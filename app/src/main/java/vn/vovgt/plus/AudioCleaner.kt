@@ -837,8 +837,9 @@ private object AudioCleanerEngine {
 
         var encoder: FlacEncoderWriter? = null
         try {
-            encoder = FlacEncoderWriter(tempFile, targetRate, targetChannels)
-            val sink = PcmByteSink(encoder, targetChannels)
+            val activeEncoder = FlacEncoderWriter(tempFile, targetRate, targetChannels)
+            encoder = activeEncoder
+            val sink = PcmByteSink(activeEncoder, targetChannels)
             val resampler = InterleavedResampler(info.sampleRate, targetRate, targetChannels) { frame ->
                 sink.append(frame)
             }
@@ -852,8 +853,9 @@ private object AudioCleanerEngine {
                 val frames = samples.size / channels
                 for (frameIndex in 0 until frames) {
                     val timeMs = sourceFrameCursor * 1000L / sampleRate
-                    while (activeInterval < keepIntervals.lastIndex &&
-                        timeMs >= keepIntervals.getOrNull(activeInterval + 1)?.first ?: Long.MAX_VALUE
+                    while (
+                        activeInterval < keepIntervals.lastIndex &&
+                        timeMs >= (keepIntervals.getOrNull(activeInterval + 1)?.first ?: Long.MAX_VALUE)
                     ) {
                         activeInterval++
                         resampler.reset()
@@ -884,8 +886,8 @@ private object AudioCleanerEngine {
                 postProgress(onProgress, value.coerceIn(0f, 1f), "Đang ghép và mã hóa FLAC…")
             }
             sink.flush()
-            encoder.finish()
-            encoder.close()
+            activeEncoder.finish()
+            activeEncoder.close()
             encoder = null
 
             require(tempFile.exists() && tempFile.length() > 42L) {
