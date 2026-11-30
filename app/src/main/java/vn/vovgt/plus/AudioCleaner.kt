@@ -555,6 +555,17 @@ internal fun AudioCleanerScreen(
                 }
             }
 
+            Text(
+                "Chẩn đoán AI: ${result.framesAnalyzed} cửa sổ · ${result.candidateFrames} cửa sổ có tín hiệu nghi là bài hát · Song tối đa ${(result.maxSongScore * 100).toInt()}% · Singing tối đa ${(result.maxSingingScore * 100).toInt()}%" +
+                    if (result.timestampGapCount > 0) {
+                        " · Đã hiệu chỉnh ${result.timestampGapCount} khoảng timestamp (${formatAudioTime(result.timestampGapMs)})"
+                    } else {
+                        ""
+                    },
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("4. Duyệt các đoạn nghi là bài hát", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 TextButton(
