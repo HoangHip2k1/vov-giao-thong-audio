@@ -154,15 +154,22 @@ private fun VovPlusApp(player: MediaController?) {
         } else if (player == null) {
             report("Đang kết nối bộ phát âm thanh, thử lại sau.")
         } else try {
-            val localMime = if (parsedUri.scheme == "content") context.contentResolver.getType(parsedUri).orEmpty() else ""
-            val mimeType = when {
-                url.substringBefore('?').endsWith(".m3u8", true) -> MimeTypes.APPLICATION_M3U8
-                url.substringBefore('?').endsWith(".mp4", true) || localMime.contains("mp4", true) -> MimeTypes.VIDEO_MP4
-                url.substringBefore('?').endsWith(".ts", true) || localMime.contains("mp2t", true) -> MimeTypes.VIDEO_MP2T
-                else -> MimeTypes.AUDIO_MPEG
+            val localMime = if (isLocal) context.contentResolver.getType(parsedUri).orEmpty() else ""
+            val mediaBuilder = MediaItem.Builder().setUri(parsedUri).setMediaId(url)
+            if (isLocal) {
+                // Let Media3 infer file:// types from their extension; for content:// use
+                // the MIME type returned by the document provider (FLAC/WAV/M4A, etc.).
+                if (localMime.isNotBlank()) mediaBuilder.setMimeType(localMime)
+            } else {
+                val remoteMime = when {
+                    url.substringBefore('?').endsWith(".m3u8", true) -> MimeTypes.APPLICATION_M3U8
+                    url.substringBefore('?').endsWith(".mp4", true) -> MimeTypes.VIDEO_MP4
+                    url.substringBefore('?').endsWith(".ts", true) -> MimeTypes.VIDEO_MP2T
+                    else -> MimeTypes.AUDIO_MPEG
+                }
+                mediaBuilder.setMimeType(remoteMime)
             }
-            val media = MediaItem.Builder().setUri(parsedUri).setMediaId(url)
-                .setMimeType(mimeType)
+            val media = mediaBuilder
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setArtist("VOV Giao thông+").build())
                 .build()
             player.setMediaItem(media)
