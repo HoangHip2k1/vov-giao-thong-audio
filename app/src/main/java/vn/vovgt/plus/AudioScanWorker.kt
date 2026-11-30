@@ -20,6 +20,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.security.MessageDigest
 
 internal object AudioScanContract {
     const val PREFS_NAME = "audio_cleaner_persistent_state"
@@ -31,6 +32,13 @@ internal object AudioScanContract {
     const val KEY_ERROR = "error_message"
     const val KEY_PROGRESS = "progress"
     const val KEY_PROGRESS_LABEL = "progress_label"
+
+    fun uniqueWorkName(sourceUri: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(sourceUri.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return "${UNIQUE_WORK_NAME}_${digest.take(16)}"
+    }
 }
 
 internal object AudioScanResultStore {
@@ -51,6 +59,18 @@ internal object AudioScanResultStore {
             .put("maxSingingScore", result.maxSingingScore.toDouble())
             .put("maxMusicScore", result.maxMusicScore.toDouble())
             .put("maxBackgroundScore", result.maxBackgroundScore.toDouble())
+            .put("maxSpeechScore", result.maxSpeechScore.toDouble())
+            .put("maxThemeScore", result.maxThemeScore.toDouble())
+            .put("maxJingleScore", result.maxJingleScore.toDouble())
+            .put("maxVocalMusicScore", result.maxVocalMusicScore.toDouble())
+            .put("maxAcapellaScore", result.maxAcapellaScore.toDouble())
+            .put("highConfidenceFrames", result.highConfidenceFrames)
+            .put("vocalCandidateFrames", result.vocalCandidateFrames)
+            .put("instrumentalCandidateFrames", result.instrumentalCandidateFrames)
+            .put("protectedFrames", result.protectedFrames)
+            .put("sourceUri", result.sourceUri)
+            .put("sourceName", result.sourceName)
+            .put("sourceMimeType", result.sourceMimeType)
             .put("timestampGapCount", result.timestampGapCount)
             .put("timestampGapMs", result.timestampGapMs)
             .put("timestampResetCount", result.timestampResetCount)
@@ -113,6 +133,18 @@ internal object AudioScanResultStore {
                 maxSingingScore = root.optDouble("maxSingingScore", 0.0).toFloat(),
                 maxMusicScore = root.optDouble("maxMusicScore", 0.0).toFloat(),
                 maxBackgroundScore = root.optDouble("maxBackgroundScore", 0.0).toFloat(),
+                maxSpeechScore = root.optDouble("maxSpeechScore", 0.0).toFloat(),
+                maxThemeScore = root.optDouble("maxThemeScore", 0.0).toFloat(),
+                maxJingleScore = root.optDouble("maxJingleScore", 0.0).toFloat(),
+                maxVocalMusicScore = root.optDouble("maxVocalMusicScore", 0.0).toFloat(),
+                maxAcapellaScore = root.optDouble("maxAcapellaScore", 0.0).toFloat(),
+                highConfidenceFrames = root.optInt("highConfidenceFrames", 0),
+                vocalCandidateFrames = root.optInt("vocalCandidateFrames", 0),
+                instrumentalCandidateFrames = root.optInt("instrumentalCandidateFrames", 0),
+                protectedFrames = root.optInt("protectedFrames", 0),
+                sourceUri = root.optString("sourceUri", ""),
+                sourceName = root.optString("sourceName", ""),
+                sourceMimeType = root.optString("sourceMimeType", ""),
                 timestampGapCount = root.optInt("timestampGapCount", 0),
                 timestampGapMs = root.optLong("timestampGapMs", 0L),
                 timestampResetCount = root.optInt("timestampResetCount", 0)
@@ -137,7 +169,7 @@ class AudioScanWorker(
         return try {
             setForeground(createForegroundInfo("Đang chuẩn bị mô hình AI…"))
             var lastPercent = -1
-            val result = AudioCleanerEngine.scan(applicationContext, uri) { value, label ->
+            val result = AudioCleanerEngine.scan(applicationContext, uri, sourceName) { value, label ->
                 val normalized = value.coerceIn(0f, 1f)
                 val percent = (normalized * 100f).toInt()
                 if (percent != lastPercent) {
