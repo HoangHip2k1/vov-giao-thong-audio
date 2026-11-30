@@ -340,7 +340,7 @@ internal fun AudioCleanerScreen(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text("AI phân tích ngay trên thiết bị", fontWeight = FontWeight.Bold)
                     Text(
-                        "Âm thanh gốc không được tải lên máy chủ. Mô hình AI tải một lần khi sử dụng lần đầu.",
+                        "Âm thanh gốc không được tải lên máy chủ. AI chạy nền với thông báo tiến trình; bạn có thể chuyển sang tab khác trong lúc chờ.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
