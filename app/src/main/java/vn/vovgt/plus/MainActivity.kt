@@ -216,6 +216,7 @@ private fun VovPlusApp(player: MediaController?) {
         Tab.DOWNLOADS -> "QUẢN LÝ NỘI DUNG OFFLINE"
         Tab.JOURNAL -> "LỊCH SỬ TÁC VỤ"
         Tab.ACCOUNT -> "ĐĂNG NHẬP VOV MEDIA"
+        Tab.CUTTER -> "NHẬN DIỆN & LOẠI BỎ BÀI HÁT"
         Tab.MORE -> "CÔNG CỤ & TIỆN ÍCH"
     }
 
