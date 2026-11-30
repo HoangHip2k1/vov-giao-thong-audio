@@ -141,7 +141,7 @@ internal data class AudioScanResult(
     val channels: Int
 )
 
-private data class AudioExportResult(
+internal data class AudioExportResult(
     val audioUri: Uri,
     val reportUri: Uri?,
     val fileName: String,
