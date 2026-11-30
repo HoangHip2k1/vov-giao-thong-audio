@@ -1061,7 +1061,7 @@ internal object AudioCleanerEngine {
                 highConfidenceFrames = decisions.count { it.highConfidence },
                 vocalCandidateFrames = decisions.count { it.vocal },
                 instrumentalCandidateFrames = decisions.count { it.instrumental },
-                protectedFrames = decisions.count { it.protected },
+                protectedFrames = decisions.count { it.isProtected },
                 sourceUri = uri.toString(),
                 sourceName = sourceName,
                 sourceMimeType = info.mimeType,
