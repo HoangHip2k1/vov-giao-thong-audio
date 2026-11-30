@@ -652,7 +652,11 @@ internal fun AudioCleanerScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("4. Duyệt các đoạn nghi là bài hát", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 TextButton(
-                    onClick = { segments = result.segments.map { it.copy(enabled = true) } },
+                    onClick = {
+                        segments = result.segments.map {
+                            it.copy(enabled = it.manual || it.reason == "Bài hát")
+                        }
+                    },
                     enabled = segments.isNotEmpty()
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
