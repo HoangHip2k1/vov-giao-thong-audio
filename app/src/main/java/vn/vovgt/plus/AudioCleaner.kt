@@ -124,13 +124,17 @@ private data class AudioFrameScores(
     val music: Float,
     val background: Float,
     val theme: Float,
-    val jingle: Float
+    val jingle: Float,
+    val speech: Float
 )
 
 private data class AudioTrackInfo(
     val durationMs: Long,
     val sampleRate: Int,
-    val channels: Int
+    val channels: Int,
+    val timestampGapCount: Int = 0,
+    val timestampGapMs: Long = 0L,
+    val timestampResetCount: Int = 0
 )
 
 internal data class AudioScanResult(
@@ -138,7 +142,16 @@ internal data class AudioScanResult(
     val waveform: List<Float>,
     val segments: List<AudioCutSegment>,
     val sampleRate: Int,
-    val channels: Int
+    val channels: Int,
+    val framesAnalyzed: Int = 0,
+    val candidateFrames: Int = 0,
+    val maxSongScore: Float = 0f,
+    val maxSingingScore: Float = 0f,
+    val maxMusicScore: Float = 0f,
+    val maxBackgroundScore: Float = 0f,
+    val timestampGapCount: Int = 0,
+    val timestampGapMs: Long = 0L,
+    val timestampResetCount: Int = 0
 )
 
 internal data class AudioExportResult(
@@ -542,6 +555,17 @@ internal fun AudioCleanerScreen(
                 }
             }
 
+            Text(
+                "Chẩn đoán AI: ${result.framesAnalyzed} cửa sổ · ${result.candidateFrames} cửa sổ có tín hiệu nghi là bài hát · Song tối đa ${(result.maxSongScore * 100).toInt()}% · Singing tối đa ${(result.maxSingingScore * 100).toInt()}%" +
+                    if (result.timestampGapCount > 0) {
+                        " · Đã hiệu chỉnh ${result.timestampGapCount} khoảng timestamp (${formatAudioTime(result.timestampGapMs)})"
+                    } else {
+                        ""
+                    },
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("4. Duyệt các đoạn nghi là bài hát", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 TextButton(
@@ -556,12 +580,32 @@ internal fun AudioCleanerScreen(
 
             if (segments.isEmpty()) {
                 Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(14.dp)) {
-                    Text(
-                        "AI chưa phát hiện đoạn bài hát rõ ràng. Bạn có thể tự thêm đoạn cần cắt bên dưới.",
+                    Column(
                         Modifier.fillMaxWidth().padding(12.dp),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            if (result.candidateFrames > 0) {
+                                "Có tín hiệu nghi là nhạc nhưng chưa đủ liên tục để tạo đoạn cắt. Hãy nghe kiểm tra các vùng có điểm cao."
+                            } else {
+                                "AI chưa tìm thấy đoạn vượt ngưỡng nhận diện bài hát. Điều này không có nghĩa chắc chắn file không có bài hát."
+                            },
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            "Đã phân tích ${result.framesAnalyzed} cửa sổ · Song cao nhất ${(result.maxSongScore * 100).toInt()}% · Singing ${(result.maxSingingScore * 100).toInt()}% · Music ${(result.maxMusicScore * 100).toInt()}% · Background music ${(result.maxBackgroundScore * 100).toInt()}%",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (result.timestampGapCount > 0 || result.timestampResetCount > 0) {
+                            Text(
+                                "Đã hiệu chỉnh ${result.timestampGapCount} khoảng gián đoạn timestamp (${formatAudioTime(result.timestampGapMs)}) và ${result.timestampResetCount} lần đặt lại timestamp.",
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                    }
                 }
             } else {
                 segments.forEachIndexed { index, segment ->
@@ -818,17 +862,22 @@ private fun AudioWaveform(
     val background = MaterialTheme.colorScheme.surfaceVariant
     val keepColor = MaterialTheme.colorScheme.primary
     Canvas(modifier.clip(RoundedCornerShape(12.dp)).background(background)) {
-        if (waveform.isEmpty()) return@Canvas
-        val count = min(waveform.size, 240)
+        if (waveform.isEmpty() || size.width <= 0f) return@Canvas
+        val count = min(waveform.size, size.width.toInt().coerceAtLeast(240))
         val stride = waveform.size.toFloat() / count.toFloat()
         val barStep = size.width / count.toFloat()
         for (index in 0 until count) {
-            val sourceIndex = (index * stride).toInt().coerceIn(0, waveform.lastIndex)
-            val amplitude = waveform[sourceIndex].coerceIn(0.035f, 1f)
+            val from = (index * stride).toInt().coerceIn(0, waveform.lastIndex)
+            val toExclusive = ((index + 1) * stride).toInt().coerceAtLeast(from + 1).coerceAtMost(waveform.size)
+            var peak = 0f
+            for (sampleIndex in from until toExclusive) {
+                peak = max(peak, waveform[sampleIndex])
+            }
+            val amplitude = peak.coerceIn(0f, 1f)
             val timeMs = (index.toLong() * durationMs / count).coerceAtMost(durationMs)
             val marked = segments.any { it.enabled && timeMs in it.startMs..it.endMs }
             val color = if (marked) Color(0xFFE05C67) else keepColor
-            val halfHeight = (amplitude * size.height * .44f).coerceAtLeast(2f)
+            val halfHeight = (amplitude * size.height * .44f).coerceAtLeast(0.75f)
             val x = (index + .5f) * barStep
             drawLine(
                 color = color,
@@ -871,18 +920,22 @@ internal object AudioCleanerEngine {
             val scanner = YamnetStreamScanner(interpreter)
             var resampler: StreamingMonoResampler? = null
             postProgress(onProgress, .12f, "Đang đọc và phân tích âm thanh…")
-            val info = AudioPcmDecoder.decode(context, uri, { samples, sampleRate, channels ->
+            val info = AudioPcmDecoder.decode(context, uri, { samples, sampleRate, channels, chunkPtsUs ->
                 if (resampler == null || resampler?.sourceRate != sampleRate) {
-                    resampler = StreamingMonoResampler(sampleRate) { sample -> scanner.accept(sample) }
+                    resampler = StreamingMonoResampler(sampleRate) { sample, timeUs ->
+                        scanner.accept(sample, timeUs)
+                    }
                 }
                 val activeResampler = resampler ?: return@decode
-                val frameCount = samples.size / channels.coerceAtLeast(1)
+                val safeChannels = channels.coerceAtLeast(1)
+                val frameCount = samples.size / safeChannels
                 for (frame in 0 until frameCount) {
                     var sum = 0f
-                    for (channel in 0 until channels) {
-                        sum += samples[frame * channels + channel].toFloat() / 32768f
+                    for (channel in 0 until safeChannels) {
+                        sum += samples[frame * safeChannels + channel].toFloat() / 32768f
                     }
-                    activeResampler.accept(sum / channels.coerceAtLeast(1))
+                    val sampleTimeUs = chunkPtsUs + frame.toLong() * 1_000_000L / sampleRate
+                    activeResampler.accept(sum / safeChannels, sampleTimeUs)
                 }
             }) { value ->
                 postProgress(
@@ -891,17 +944,27 @@ internal object AudioCleanerEngine {
                     "AI đang quét: ${(value * 100).toInt().coerceIn(0, 100)}%"
                 )
             }
-            scanner.finish()
             val duration = info.durationMs.takeIf { it > 0L }
-                ?: scanner.samplesProcessed * 1000L / MODEL_RATE
+                ?: scanner.timelineDurationUs / 1000L
+            scanner.finish(duration * 1000L)
             val segments = makeSongSegments(scanner.frames, duration)
+            val frames = scanner.frames
             postProgress(onProgress, 1f, "Hoàn tất phân tích.")
             AudioScanResult(
                 durationMs = duration,
                 waveform = scanner.waveform,
                 segments = segments,
                 sampleRate = info.sampleRate,
-                channels = info.channels
+                channels = info.channels,
+                framesAnalyzed = frames.size,
+                candidateFrames = frames.count { isSongCandidate(it) },
+                maxSongScore = frames.maxOfOrNull { it.song } ?: 0f,
+                maxSingingScore = frames.maxOfOrNull { it.singing } ?: 0f,
+                maxMusicScore = frames.maxOfOrNull { it.music } ?: 0f,
+                maxBackgroundScore = frames.maxOfOrNull { it.background } ?: 0f,
+                timestampGapCount = info.timestampGapCount,
+                timestampGapMs = info.timestampGapMs,
+                timestampResetCount = info.timestampResetCount
             )
         } finally {
             interpreter.close()
@@ -952,17 +1015,32 @@ internal object AudioCleanerEngine {
             val resampler = InterleavedResampler(info.sampleRate, targetRate, targetChannels) { frame ->
                 sink.append(frame)
             }
-            var sourceFrameCursor = 0L
             var activeInterval = -1
+            var lastDecodedEndUs: Long? = null
             val fadeMs = 12L
             val channelFrame = FloatArray(targetChannels)
-            AudioPcmDecoder.decode(context, sourceUri, { samples, sampleRate, channels ->
+            AudioPcmDecoder.decode(context, sourceUri, { samples, sampleRate, channels, chunkPtsUs ->
                 require(sampleRate == info.sampleRate && channels == info.channels) {
                     "Định dạng âm thanh thay đổi trong quá trình giải mã."
                 }
                 val frames = samples.size / channels
+                val previousEndUs = lastDecodedEndUs
+                if (previousEndUs != null && chunkPtsUs - previousEndUs > 250_000L) {
+                    val gapStartUs = previousEndUs
+                    val gapEndUs = chunkPtsUs
+                    for (interval in keepIntervals) {
+                        val silenceStartUs = max(gapStartUs, interval.first * 1000L)
+                        val silenceEndUs = min(gapEndUs, interval.second * 1000L)
+                        if (silenceEndUs > silenceStartUs) {
+                            val silenceFrames = ((silenceEndUs - silenceStartUs) * targetRate / 1_000_000L)
+                            sink.appendSilenceFrames(silenceFrames)
+                        }
+                    }
+                    resampler.reset()
+                }
                 for (frameIndex in 0 until frames) {
-                    val timeMs = sourceFrameCursor * 1000L / sampleRate
+                    val timeUs = chunkPtsUs + frameIndex.toLong() * 1_000_000L / sampleRate
+                    val timeMs = timeUs / 1000L
                     while (
                         activeInterval < keepIntervals.lastIndex &&
                         timeMs >= (keepIntervals.getOrNull(activeInterval + 1)?.first ?: Long.MAX_VALUE)
@@ -984,8 +1062,8 @@ internal object AudioCleanerEngine {
                         }
                         resampler.accept(channelFrame)
                     }
-                    sourceFrameCursor++
                 }
+                lastDecodedEndUs = chunkPtsUs + frames.toLong() * 1_000_000L / sampleRate
                 sink.flushIfNeeded()
             }) { value ->
                 postProgress(onProgress, value.coerceIn(0f, 1f), "Đang ghép và mã hóa FLAC…")
@@ -1084,6 +1162,23 @@ internal object AudioCleanerEngine {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
+    private fun isSongCandidate(frame: AudioFrameScores): Boolean {
+        val directSong = frame.song >= 0.10f
+        val sungMusic = frame.singing >= 0.18f && frame.music >= 0.06f
+        val strongSinging = frame.singing >= 0.30f
+        val corroboratedSong = frame.song >= 0.06f && frame.music >= 0.20f
+        val hasSongEvidence = directSong || sungMusic || strongSinging || corroboratedSong
+
+        val strongSongEvidence = frame.song >= 0.24f || frame.singing >= 0.32f
+        val protectedJingle = frame.jingle >= 0.25f
+        val protectedTheme = frame.theme >= 0.35f && !strongSongEvidence
+        val protectedBackgroundBed = frame.background >= 0.35f && !strongSongEvidence
+        return hasSongEvidence &&
+            !protectedJingle &&
+            !protectedTheme &&
+            !protectedBackgroundBed
+    }
+
     private fun makeSongSegments(
         frames: List<AudioFrameScores>,
         durationMs: Long
@@ -1091,26 +1186,22 @@ internal object AudioCleanerEngine {
         val groups = mutableListOf<MutableList<AudioFrameScores>>()
         var current: MutableList<AudioFrameScores>? = null
         var lastCandidateEndMs = -1L
-        for (frame in frames) {
-            val protectedMusic = max(frame.background, max(frame.theme, frame.jingle)) >= 0.16f
-            val songCandidate =
-                (frame.song >= 0.18f || (frame.singing >= 0.24f && frame.music >= 0.10f)) &&
-                    !protectedMusic
-            if (songCandidate) {
-                if (current == null || frame.startMs - lastCandidateEndMs > 2500L) {
+        for (frame in frames.sortedBy { it.startMs }) {
+            if (isSongCandidate(frame)) {
+                if (current == null || frame.startMs - lastCandidateEndMs > 1_500L) {
                     current = mutableListOf()
                     groups += current
                 }
                 current.add(frame)
-                lastCandidateEndMs = frame.endMs
-            } else if (current != null && frame.startMs - lastCandidateEndMs > 2500L) {
+                lastCandidateEndMs = max(lastCandidateEndMs, frame.endMs)
+            } else if (current != null && frame.startMs - lastCandidateEndMs > 1_500L) {
                 current = null
             }
         }
         return groups.mapNotNull { group ->
-            val start = (group.first().startMs - 250L).coerceAtLeast(0L)
-            val end = (group.last().endMs + 250L).coerceAtMost(durationMs)
-            if (end - start < 8_000L) return@mapNotNull null
+            val start = (group.first().startMs - 300L).coerceAtLeast(0L)
+            val end = (group.maxOf { it.endMs } + 300L).coerceAtMost(durationMs)
+            if (end - start < 2_000L) return@mapNotNull null
             val confidence = (group.map { max(it.song, it.singing) }.average() * 100.0)
                 .toInt().coerceIn(1, 99)
             AudioCutSegment(
@@ -1207,46 +1298,99 @@ internal object AudioCleanerEngine {
 
 private class YamnetStreamScanner(private val interpreter: Interpreter) {
     private val window = FloatArray(15_600)
+    private val hopSize = 7_680
     private var count = 0
+    private var newSamplesSinceInference = 0
+    private var windowStartUs = 0L
+    private var lastSampleTimeUs: Long? = null
     var samplesProcessed = 0L
+        private set
+    var timelineDurationUs = 0L
         private set
     val frames = mutableListOf<AudioFrameScores>()
     private val waveformBins = mutableListOf<Float>()
+    private var waveformBinIndex = -1L
     private var rmsSum = 0.0
     private var rmsCount = 0
 
-    fun accept(sample: Float) {
-        val clipped = sample.coerceIn(-1f, 1f)
-        window[count++] = clipped
+    fun accept(sample: Float, timeUs: Long) {
+        val previousTimeUs = lastSampleTimeUs
+        if (previousTimeUs != null) {
+            val deltaUs = timeUs - previousTimeUs
+            if (deltaUs > 250_000L) {
+                count = 0
+                newSamplesSinceInference = 0
+                windowStartUs = timeUs
+            } else if (deltaUs <= 0L) {
+                return
+            }
+        }
+        if (count == 0) windowStartUs = timeUs
+
+        appendWaveformSample(sample, timeUs)
+        window[count++] = sample.coerceIn(-1f, 1f)
         samplesProcessed++
-        rmsSum += clipped * clipped
-        rmsCount++
-        if (rmsCount >= 8_000) flushWaveformBin()
+        newSamplesSinceInference++
+        timelineDurationUs = max(timelineDurationUs, timeUs + 1_000_000L / 16_000L)
+        lastSampleTimeUs = timeUs
+
         if (count == window.size) {
-            val output = arrayOf(FloatArray(521))
-            interpreter.run(window, output)
-            val scores = output[0]
-            val startMs = (samplesProcessed - window.size) * 1000L / 16_000L
-            frames += AudioFrameScores(
-                startMs = startMs,
-                endMs = startMs + 975L,
-                song = scores[261],
-                singing = scores[24],
-                music = scores[132],
-                background = scores[262],
-                theme = scores[263],
-                jingle = scores[264]
-            )
-            count = 0
+            inferWindow(windowStartUs, windowStartUs + 975_000L)
+            System.arraycopy(window, hopSize, window, 0, window.size - hopSize)
+            count = window.size - hopSize
+            windowStartUs += hopSize.toLong() * 1_000_000L / 16_000L
+            newSamplesSinceInference = 0
         }
     }
 
-    fun finish() {
+    fun finish(durationUs: Long) {
+        if (count >= window.size / 2 && newSamplesSinceInference >= hopSize / 2) {
+            val actualEndUs = (lastSampleTimeUs ?: windowStartUs) + 1_000_000L / 16_000L
+            for (index in count until window.size) window[index] = 0f
+            inferWindow(windowStartUs, min(windowStartUs + 975_000L, actualEndUs))
+        }
         if (rmsCount > 0) flushWaveformBin()
+        val targetBins = ((durationUs.coerceAtLeast(0L) + 499_999L) / 500_000L).toInt()
+        while (waveformBins.size < targetBins) waveformBins += 0f
     }
 
     val waveform: List<Float>
         get() = waveformBins.toList()
+
+    private fun inferWindow(startUs: Long, actualEndUs: Long) {
+        val output = arrayOf(FloatArray(521))
+        interpreter.run(window, output)
+        val scores = output[0]
+        val endUs = min(startUs + 975_000L, actualEndUs)
+        if (endUs <= startUs) return
+        frames += AudioFrameScores(
+            startMs = startUs / 1000L,
+            endMs = endUs / 1000L,
+            song = scores[261],
+            singing = scores[24],
+            music = scores[132],
+            background = scores[262],
+            theme = scores[263],
+            jingle = scores[264],
+            speech = scores[0]
+        )
+    }
+
+    private fun appendWaveformSample(sample: Float, timeUs: Long) {
+        val bin = timeUs / 500_000L
+        if (waveformBinIndex < 0L) {
+            waveformBinIndex = bin
+        } else if (bin > waveformBinIndex) {
+            if (rmsCount > 0) flushWaveformBin()
+            while (waveformBinIndex + 1L < bin) {
+                waveformBins += 0f
+                waveformBinIndex++
+            }
+            waveformBinIndex = bin
+        }
+        rmsSum += sample.toDouble() * sample.toDouble()
+        rmsCount++
+    }
 
     private fun flushWaveformBin() {
         waveformBins += sqrt(rmsSum / rmsCount.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
@@ -1257,27 +1401,49 @@ private class YamnetStreamScanner(private val interpreter: Interpreter) {
 
 private class StreamingMonoResampler(
     val sourceRate: Int,
-    private val onSample: (Float) -> Unit
+    private val onSample: (Float, Long) -> Unit
 ) {
     private var previous = 0f
+    private var previousTimeUs = 0L
     private var hasPrevious = false
     private var phase = 0.0
     private val ratio = 16_000.0 / sourceRate.toDouble()
 
-    fun accept(sample: Float) {
+    fun reset() {
+        hasPrevious = false
+        phase = 0.0
+    }
+
+    fun accept(sample: Float, timeUs: Long) {
         if (!hasPrevious) {
             previous = sample
+            previousTimeUs = timeUs
             hasPrevious = true
-            onSample(sample)
+            onSample(sample, timeUs)
             return
         }
+
+        val deltaUs = timeUs - previousTimeUs
+        val expectedDeltaUs = 1_000_000.0 / sourceRate.toDouble()
+        if (deltaUs <= 0L || deltaUs > expectedDeltaUs * 2.5) {
+            reset()
+            previous = sample
+            previousTimeUs = timeUs
+            hasPrevious = true
+            onSample(sample, timeUs)
+            return
+        }
+
         phase += ratio
         while (phase >= 1.0) {
             val fraction = (1.0 - (phase - 1.0) / ratio).coerceIn(0.0, 1.0).toFloat()
-            onSample(previous + (sample - previous) * fraction)
+            val interpolated = previous + (sample - previous) * fraction
+            val interpolatedTimeUs = previousTimeUs + (deltaUs * fraction).toLong()
+            onSample(interpolated, interpolatedTimeUs)
             phase -= 1.0
         }
         previous = sample
+        previousTimeUs = timeUs
     }
 }
 
@@ -1333,6 +1499,22 @@ private class PcmByteSink(
             buffer[size++] = ((sample shr 8) and 0xff).toByte()
         }
         if (size >= buffer.size - channels * 2) flush()
+    }
+
+    fun appendSilenceFrames(frameCount: Long) {
+        if (frameCount <= 0L) return
+        flush()
+        val bytesPerFrame = channels * 2
+        val chunkBytes = buffer.size - buffer.size % bytesPerFrame
+        val zeroChunk = ByteArray(chunkBytes)
+        val maxFrames = (chunkBytes / bytesPerFrame).toLong()
+        var remaining = frameCount
+        while (remaining > 0L) {
+            val frames = min(remaining, maxFrames)
+            val bytes = (frames * bytesPerFrame).toInt()
+            encoder.write(if (bytes == zeroChunk.size) zeroChunk else zeroChunk.copyOf(bytes))
+            remaining -= frames
+        }
     }
 
     fun flushIfNeeded() {
@@ -1494,7 +1676,7 @@ private object AudioPcmDecoder {
     suspend fun decode(
         context: Context,
         uri: Uri,
-        onPcm: (ShortArray, Int, Int) -> Unit,
+        onPcm: (ShortArray, Int, Int, Long) -> Unit,
         onProgress: (Float) -> Unit
     ): AudioTrackInfo {
         val coroutine = currentCoroutineContext()
@@ -1523,7 +1705,14 @@ private object AudioPcmDecoder {
             val bufferInfo = MediaCodec.BufferInfo()
             var inputEos = false
             var outputEos = false
-            var lastProgressAt = 0L
+            var firstOutputPtsUs: Long? = null
+            var lastOutputEndUs: Long? = null
+            var timelineOffsetUs = 0L
+            var lastProgressAtUs = 0L
+            var timestampGapCount = 0
+            var timestampGapTotalUs = 0L
+            var timestampResetCount = 0
+
             while (!outputEos) {
                 coroutine.ensureActive()
                 if (!inputEos) {
@@ -1570,13 +1759,48 @@ private object AudioPcmDecoder {
                             data.limit(bufferInfo.offset + bufferInfo.size)
                             val bytes = ByteArray(bufferInfo.size)
                             data.get(bytes)
-                            onPcm(toPcm16(bytes, pcmEncoding), sampleRate, channels)
-                            if (durationUs > 0L && bufferInfo.presentationTimeUs >= 0L) {
-                                val now = bufferInfo.presentationTimeUs
-                                if (now - lastProgressAt >= 500_000L) {
-                                    onProgress((now.toFloat() / durationUs).coerceIn(0f, 1f))
-                                    lastProgressAt = now
+                            val pcm = toPcm16(bytes, pcmEncoding)
+                            val safeChannels = channels.coerceAtLeast(1)
+                            val pcmFrames = pcm.size / safeChannels
+                            val chunkDurationUs = pcmFrames.toLong() * 1_000_000L / sampleRate.coerceAtLeast(1)
+
+                            val rawPtsUs = bufferInfo.presentationTimeUs
+                            val relativeCandidateUs = if (rawPtsUs >= 0L) {
+                                if (firstOutputPtsUs == null) firstOutputPtsUs = rawPtsUs
+                                rawPtsUs - (firstOutputPtsUs ?: rawPtsUs) + timelineOffsetUs
+                            } else {
+                                lastOutputEndUs ?: 0L
+                            }
+
+                            val previousEndUs = lastOutputEndUs
+                            val chunkPtsUs = if (previousEndUs == null) {
+                                relativeCandidateUs.coerceAtLeast(0L)
+                            } else {
+                                val deltaUs = relativeCandidateUs - previousEndUs
+                                when {
+                                    deltaUs > 250_000L -> {
+                                        timestampGapCount++
+                                        timestampGapTotalUs += deltaUs
+                                        relativeCandidateUs
+                                    }
+                                    deltaUs < -250_000L -> {
+                                        timestampResetCount++
+                                        timelineOffsetUs += previousEndUs - relativeCandidateUs
+                                        previousEndUs
+                                    }
+                                    deltaUs < 0L -> previousEndUs
+                                    else -> relativeCandidateUs
                                 }
+                            }
+
+                            onPcm(pcm, sampleRate, channels, chunkPtsUs)
+                            lastOutputEndUs = max(previousEndUs ?: 0L, chunkPtsUs + chunkDurationUs)
+
+                            if (durationUs > 0L && chunkPtsUs - lastProgressAtUs >= 500_000L) {
+                                val fraction = (chunkPtsUs.toFloat() / durationUs.toFloat())
+                                    .coerceIn(0f, 0.99f)
+                                onProgress(fraction)
+                                lastProgressAtUs = chunkPtsUs
                             }
                         }
                         outputEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -1585,10 +1809,14 @@ private object AudioPcmDecoder {
                 }
             }
             onProgress(1f)
+            val resolvedDurationUs = durationUs.takeIf { it > 0L } ?: (lastOutputEndUs ?: 0L)
             return AudioTrackInfo(
-                durationMs = durationUs / 1000L,
+                durationMs = resolvedDurationUs / 1000L,
                 sampleRate = sampleRate,
-                channels = channels
+                channels = channels,
+                timestampGapCount = timestampGapCount,
+                timestampGapMs = timestampGapTotalUs / 1000L,
+                timestampResetCount = timestampResetCount
             )
         } finally {
             try { decoder?.stop() } catch (_: Exception) { }
