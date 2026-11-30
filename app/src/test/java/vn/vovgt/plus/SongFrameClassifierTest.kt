@@ -75,7 +75,7 @@ class SongFrameClassifierTest {
             frame(music = 0.95f, speech = 0.05f, theme = 0.42f, jingle = 0.65f)
         )
         assertFalse(result.candidate)
-        assertTrue(result.protected)
+        assertTrue(result.isProtected)
     }
 
     @Test
