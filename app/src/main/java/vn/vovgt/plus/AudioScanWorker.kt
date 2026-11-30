@@ -45,6 +45,15 @@ internal object AudioScanResultStore {
             .put("durationMs", result.durationMs)
             .put("sampleRate", result.sampleRate)
             .put("channels", result.channels)
+            .put("framesAnalyzed", result.framesAnalyzed)
+            .put("candidateFrames", result.candidateFrames)
+            .put("maxSongScore", result.maxSongScore.toDouble())
+            .put("maxSingingScore", result.maxSingingScore.toDouble())
+            .put("maxMusicScore", result.maxMusicScore.toDouble())
+            .put("maxBackgroundScore", result.maxBackgroundScore.toDouble())
+            .put("timestampGapCount", result.timestampGapCount)
+            .put("timestampGapMs", result.timestampGapMs)
+            .put("timestampResetCount", result.timestampResetCount)
             .put("waveform", JSONArray().apply {
                 result.waveform.forEach { put(it.toDouble()) }
             })
@@ -97,7 +106,16 @@ internal object AudioScanResultStore {
                 waveform = waveform,
                 segments = segments,
                 sampleRate = root.getInt("sampleRate"),
-                channels = root.getInt("channels")
+                channels = root.getInt("channels"),
+                framesAnalyzed = root.optInt("framesAnalyzed", 0),
+                candidateFrames = root.optInt("candidateFrames", 0),
+                maxSongScore = root.optDouble("maxSongScore", 0.0).toFloat(),
+                maxSingingScore = root.optDouble("maxSingingScore", 0.0).toFloat(),
+                maxMusicScore = root.optDouble("maxMusicScore", 0.0).toFloat(),
+                maxBackgroundScore = root.optDouble("maxBackgroundScore", 0.0).toFloat(),
+                timestampGapCount = root.optInt("timestampGapCount", 0),
+                timestampGapMs = root.optLong("timestampGapMs", 0L),
+                timestampResetCount = root.optInt("timestampResetCount", 0)
             )
         } catch (_: Exception) {
             null
