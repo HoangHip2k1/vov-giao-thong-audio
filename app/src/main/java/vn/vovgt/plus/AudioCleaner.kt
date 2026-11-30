@@ -873,7 +873,7 @@ private fun AudioWaveform(
             for (sampleIndex in from until toExclusive) {
                 peak = max(peak, waveform[sampleIndex])
             }
-            val amplitude = sqrt(peak.coerceIn(0f, 1f))
+            val amplitude = peak.coerceIn(0f, 1f)
             val timeMs = (index.toLong() * durationMs / count).coerceAtMost(durationMs)
             val marked = segments.any { it.enabled && timeMs in it.startMs..it.endMs }
             val color = if (marked) Color(0xFFE05C67) else keepColor
@@ -1201,7 +1201,7 @@ internal object AudioCleanerEngine {
         return groups.mapNotNull { group ->
             val start = (group.first().startMs - 300L).coerceAtLeast(0L)
             val end = (group.maxOf { it.endMs } + 300L).coerceAtMost(durationMs)
-            if (end - start < 1_500L) return@mapNotNull null
+            if (end - start < 2_000L) return@mapNotNull null
             val confidence = (group.map { max(it.song, it.singing) }.average() * 100.0)
                 .toInt().coerceIn(1, 99)
             AudioCutSegment(
