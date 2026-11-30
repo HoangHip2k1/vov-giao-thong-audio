@@ -16,6 +16,11 @@ android {
         versionName = "1.0.0"
     }
     buildTypes {
+        debug {
+            // Keep preview builds installable alongside the existing production app.
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+        }
         release {
             isMinifyEnabled = false
         }
