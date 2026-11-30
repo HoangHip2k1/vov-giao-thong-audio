@@ -625,20 +625,52 @@ private fun VovArchiveBrowserScreen(report: (String) -> Unit, active: Boolean) {
 
 @Composable
 private fun SectionTitle(title: String, subtitle: String? = null) {
-    Column(Modifier.fillMaxWidth()) {
-        Text(title, fontSize = 23.sp, fontWeight = FontWeight.Bold)
-        if (subtitle != null) {
-            Spacer(Modifier.height(4.dp))
-            Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            Modifier
+                .padding(top = 2.dp)
+                .width(4.dp)
+                .height(if (subtitle == null) 26.dp else 38.dp)
+                .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(50))
+        )
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = (-0.35).sp,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (subtitle != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    subtitle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun GlassCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Surface(modifier = modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surface, tonalElevation = 1.dp,
-        shadowElevation = 1.dp, content = { Column(Modifier.padding(16.dp), content = content) })
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
+        shadowElevation = 1.dp,
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f)
+        ),
+        content = { Column(Modifier.padding(16.dp), content = content) }
+    )
 }
 
 @Composable
@@ -753,47 +785,107 @@ private fun ProgramCard(
 ) {
     GlassCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(48.dp).background(
-                if (isLive) Color(0xFFFFE8E8) else MaterialTheme.colorScheme.primaryContainer,
-                RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) {
-                Icon(if (isLive) Icons.Default.GraphicEq else Icons.Default.Headphones,
-                    contentDescription = null, tint = if (isLive) Color(0xFFD83948) else MaterialTheme.colorScheme.primary)
+            Box(
+                Modifier
+                    .size(50.dp)
+                    .background(
+                        if (isLive) Color(0xFFFFE8E8) else MaterialTheme.colorScheme.primaryContainer,
+                        RoundedCornerShape(15.dp)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    if (isLive) Icons.Default.GraphicEq else Icons.Default.Headphones,
+                    contentDescription = null,
+                    tint = if (isLive) Color(0xFFD83948) else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(23.dp)
+                )
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(program.title, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    fontSize = 15.sp)
-                Spacer(Modifier.height(3.dp))
-                Text("${program.start} – ${if (program.end == "23:59") "23:59" else program.end}",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-            }
-            if (isLive) {
-                Surface(color = Color(0xFFFFE1E3), shape = RoundedCornerShape(8.dp)) {
-                    Text("● LIVE", color = Color(0xFFC02632), fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp), fontSize = 10.sp)
+                Text(
+                    program.title,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 14.sp
+                )
+                Spacer(Modifier.height(5.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.Schedule,
+                        contentDescription = null,
+                        modifier = Modifier.size(13.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "${program.start} – ${if (program.end == "23:59") "23:59" else program.end}",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp
+                    )
                 }
-            } else if (finished) {
-                Text("Đã phát", color = Color(0xFF1BA977), fontSize = 11.sp)
-            } else {
-                Text("Sắp phát", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+            }
+            Spacer(Modifier.width(6.dp))
+            val statusLabel = when {
+                isLive -> "ĐANG PHÁT"
+                finished -> "ĐÃ PHÁT"
+                else -> "SẮP PHÁT"
+            }
+            val statusColor = when {
+                isLive -> Color(0xFFC02632)
+                finished -> Color(0xFF16845E)
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            val statusBackground = when {
+                isLive -> Color(0xFFFFE1E3)
+                finished -> Color(0xFFE0F5EB)
+                else -> MaterialTheme.colorScheme.surfaceVariant
+            }
+            Surface(color = statusBackground, shape = RoundedCornerShape(8.dp)) {
+                Text(
+                    statusLabel,
+                    color = statusColor,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    fontSize = 9.sp,
+                    maxLines = 1
+                )
             }
         }
-        Spacer(Modifier.height(10.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onCopy, enabled = canReplay, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.Default.ContentCopy, contentDescription = "Sao chép link", modifier = Modifier.size(19.dp))
+        Spacer(Modifier.height(13.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
+        Spacer(Modifier.height(9.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onCopy, enabled = canReplay, modifier = Modifier.size(38.dp)) {
+                Icon(
+                    Icons.Default.ContentCopy,
+                    contentDescription = "Sao chép link",
+                    modifier = Modifier.size(18.dp)
+                )
             }
-            OutlinedButton(onClick = onPlay, modifier = Modifier.weight(1f), enabled = finished && canReplay) {
+            OutlinedButton(
+                onClick = onPlay,
+                modifier = Modifier.weight(1f),
+                enabled = finished && canReplay,
+                shape = RoundedCornerShape(12.dp)
+            ) {
                 Icon(Icons.Default.PlayCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Nghe thử", fontSize = 12.sp)
+                Spacer(Modifier.width(5.dp))
+                Text("Nghe thử", fontSize = 12.sp, maxLines = 1)
             }
-            Button(onClick = onDownload, modifier = Modifier.weight(1f), enabled = finished && canReplay) {
+            Button(
+                onClick = onDownload,
+                modifier = Modifier.weight(1f),
+                enabled = finished && canReplay,
+                shape = RoundedCornerShape(12.dp)
+            ) {
                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(17.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(if (canReplay) "Tải" else "Chưa có link", fontSize = 12.sp)
+                Spacer(Modifier.width(5.dp))
+                Text(if (canReplay) "Tải xuống" else "Chưa có link", fontSize = 12.sp, maxLines = 1)
             }
         }
     }
@@ -801,49 +893,122 @@ private fun ProgramCard(
 
 @Composable
 private fun LiveScreen(onListen: (String, String) -> Unit) {
-    val gradient = Brush.linearGradient(listOf(Color(0xFF11285B), Color(0xFF0A9FC4)))
-    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val gradient = Brush.linearGradient(listOf(Color(0xFF0B1B3B), Color(0xFF087EAA), Color(0xFF12B8C9)))
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         item {
-            Box(Modifier.fillMaxWidth().background(gradient, RoundedCornerShape(22.dp)).padding(23.dp)) {
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Sensors, contentDescription = null, tint = Cyan)
-                        Spacer(Modifier.width(8.dp))
-                        Text("ĐANG PHÁT SÓNG", color = Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .background(gradient, RoundedCornerShape(25.dp))
+                    .padding(20.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Surface(color = Color.White.copy(alpha = .13f), shape = RoundedCornerShape(30.dp)) {
+                            Row(
+                                Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(Modifier.size(7.dp).background(Cyan, CircleShape))
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    "RADIO TRỰC TIẾP",
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = .8.sp
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "Lắng nghe mọi nẻo đường",
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            "4 kênh phát thanh · HLS / MP3",
+                            color = Color.White.copy(alpha = .82f),
+                            fontSize = 12.sp
+                        )
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Text("Lắng nghe mọi nẻo đường", color = Color.White, fontSize = 24.sp,
-                        fontWeight = FontWeight.ExtraBold)
-                    Text("4 kênh phát thanh trực tiếp · HLS / MP3", color = Color.White.copy(alpha = .83f))
+                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        Modifier
+                            .size(76.dp)
+                            .background(Color.White.copy(alpha = .12f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(42.dp)
+                        )
+                    }
                 }
             }
-            Spacer(Modifier.height(16.dp))
-            SectionTitle("Chọn đài phát thanh", "Nhấn nghe để bắt đầu, có thể phát khi khóa màn hình")
+            Spacer(Modifier.height(8.dp))
+            SectionTitle("Chọn đài phát thanh", "Phát nền được hỗ trợ khi khóa màn hình")
         }
         items(VovData.channels, key = { it.id }) { channel ->
             GlassCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(61.dp).background(MaterialTheme.colorScheme.primaryContainer,
-                        RoundedCornerShape(19.dp)), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.Radio, contentDescription = null, tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(32.dp))
+                    Box(
+                        Modifier
+                            .size(54.dp)
+                            .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(17.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Radio,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(29.dp)
+                        )
                     }
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(channel.name, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                        Text(channel.subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("● PHÁT TRỰC TIẾP", fontSize = 10.sp, color = Color(0xFFE04C53),
-                            fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(13.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(channel.name, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            channel.subtitle,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(6.dp).background(Color(0xFF19A879), CircleShape))
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                "SẴN SÀNG PHÁT",
+                                fontSize = 9.sp,
+                                color = Color(0xFF16845E),
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = .45.sp
+                            )
+                        }
                     }
-                    FilledIconButton(onClick = { onListen(channel.url, channel.subtitle) }) {
+                    FilledIconButton(
+                        onClick = { onListen(channel.url, channel.subtitle) },
+                        modifier = Modifier.size(46.dp)
+                    ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = "Nghe ${channel.name}")
                     }
                 }
             }
         }
-        item { Text("Lưu ý: nghe trực tiếp không đồng nghĩa ghi lại toàn bộ luồng phát sóng. " +
-            "Tính năng tải dành cho nội dung phát lại đã kết thúc.",
-            fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        item {
+            Text(
+                "Lưu ý: nghe trực tiếp không đồng nghĩa ghi lại toàn bộ luồng phát sóng. Tính năng tải dành cho nội dung phát lại đã kết thúc.",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
