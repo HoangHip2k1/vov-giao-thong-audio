@@ -105,6 +105,7 @@ private enum class Tab(val label: String, val navLabel: String) {
     DOWNLOADS("Tải xuống", "Tải"),
     JOURNAL("Nhật ký", ""),
     ACCOUNT("Tài khoản", ""),
+    CUTTER("Cắt nhạc", ""),
     MORE("Tiện ích", "Thêm")
 }
 private data class QueuedMedia(val url: String, val title: String)
@@ -200,7 +201,7 @@ private fun VovPlusApp(player: MediaController?) {
     )
 
     val navigationTabs = listOf(Tab.LIVE, Tab.SCHEDULE, Tab.VOV, Tab.DOWNLOADS, Tab.MORE)
-    val isMoreSection = selectedTab == Tab.MORE || selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT
+    val isMoreSection = selectedTab == Tab.MORE || selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT || selectedTab == Tab.CUTTER
     val headerSubtitle = when (selectedTab) {
         Tab.LIVE -> "RADIO TRỰC TIẾP"
         Tab.SCHEDULE -> "LỊCH PHÁT & NGHE LẠI"
@@ -223,7 +224,7 @@ private fun VovPlusApp(player: MediaController?) {
                         .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT) {
+                    if (selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT || selectedTab == Tab.CUTTER) {
                         IconButton(onClick = { selectTab(Tab.MORE) }) {
                             Icon(Icons.Default.ArrowBack, contentDescription = "Quay lại tiện ích", tint = Color.White)
                         }
@@ -376,7 +377,19 @@ private fun VovPlusApp(player: MediaController?) {
                                 )
                                 Tab.MORE -> MoreScreen(
                                     onJournal = { selectTab(Tab.JOURNAL) },
-                                    onAccount = { selectTab(Tab.ACCOUNT) }
+                                    onAccount = { selectTab(Tab.ACCOUNT) },
+                                    onAudioCleaner = { selectTab(Tab.CUTTER) }
+                                )
+                                Tab.CUTTER -> AudioCleanerScreen(
+                                    onPreview = { uri, title, positionMs ->
+                                        listen(uri.toString(), title)
+                                        scope.launch {
+                                            delay(350)
+                                            player?.seekTo(positionMs)
+                                            player?.play()
+                                        }
+                                    },
+                                    report = report
                                 )
                             }
                         }
@@ -388,7 +401,7 @@ private fun VovPlusApp(player: MediaController?) {
 }
 
 @Composable
-private fun MoreScreen(onJournal: () -> Unit, onAccount: () -> Unit) {
+private fun MoreScreen(onJournal: () -> Unit, onAccount: () -> Unit, onAudioCleaner: () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
@@ -397,6 +410,26 @@ private fun MoreScreen(onJournal: () -> Unit, onAccount: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         SectionTitle("Tiện ích", "Các khu vực bổ sung của VOV Giao thông+")
+        GlassCard(modifier = Modifier.clickable(onClick = onAudioCleaner)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(46.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.ContentCut, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("Audio Cleaner – Cắt nhạc", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Tự nhận diện bài hát, giữ nhạc nền và nhạc hiệu, xuất bản FLAC mới",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+                Icon(Icons.Default.ChevronRight, contentDescription = "Mở Audio Cleaner", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         GlassCard(modifier = Modifier.clickable(onClick = onJournal)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
