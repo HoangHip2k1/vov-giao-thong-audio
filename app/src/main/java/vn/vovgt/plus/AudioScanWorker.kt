@@ -122,14 +122,14 @@ class AudioScanWorker(
             val result = AudioCleanerEngine.scan(applicationContext, uri) { value, label ->
                 val normalized = value.coerceIn(0f, 1f)
                 val percent = (normalized * 100f).toInt()
-                setProgressAsync(
-                    workDataOf(
-                        AudioScanContract.KEY_PROGRESS to normalized,
-                        AudioScanContract.KEY_PROGRESS_LABEL to label
-                    )
-                )
                 if (percent != lastPercent) {
                     lastPercent = percent
+                    setProgressAsync(
+                        workDataOf(
+                            AudioScanContract.KEY_PROGRESS to normalized,
+                            AudioScanContract.KEY_PROGRESS_LABEL to label
+                        )
+                    )
                     updateNotification("$label ($percent%)")
                 }
             }
