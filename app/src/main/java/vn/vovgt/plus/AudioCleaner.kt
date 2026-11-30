@@ -857,9 +857,9 @@ private fun AudioWaveform(
         val barStep = size.width / count.toFloat()
         for (index in 0 until count) {
             val from = (index * stride).toInt().coerceIn(0, waveform.lastIndex)
-            val until = ((index + 1) * stride).toInt().coerceAtLeast(from + 1).coerceAtMost(waveform.size)
+            val toExclusive = ((index + 1) * stride).toInt().coerceAtLeast(from + 1).coerceAtMost(waveform.size)
             var peak = 0f
-            for (sampleIndex in from until until) {
+            for (sampleIndex in from until toExclusive) {
                 peak = max(peak, waveform[sampleIndex])
             }
             val amplitude = sqrt(peak.coerceIn(0f, 1f))
@@ -1158,9 +1158,14 @@ internal object AudioCleanerEngine {
         val corroboratedSong = frame.song >= 0.06f && frame.music >= 0.20f
         val hasSongEvidence = directSong || sungMusic || strongSinging || corroboratedSong
 
-        val protectedBed = max(frame.background, max(frame.theme, frame.jingle)) >= 0.35f
         val strongSongEvidence = frame.song >= 0.24f || frame.singing >= 0.32f
-        return hasSongEvidence && (!protectedBed || strongSongEvidence)
+        val protectedJingle = frame.jingle >= 0.25f
+        val protectedTheme = frame.theme >= 0.35f && !strongSongEvidence
+        val protectedBackgroundBed = frame.background >= 0.35f && !strongSongEvidence
+        return hasSongEvidence &&
+            !protectedJingle &&
+            !protectedTheme &&
+            !protectedBackgroundBed
     }
 
     private fun makeSongSegments(
