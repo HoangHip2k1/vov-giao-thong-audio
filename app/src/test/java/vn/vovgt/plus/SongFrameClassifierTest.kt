@@ -66,7 +66,7 @@ class SongFrameClassifierTest {
             )
         )
         assertFalse(result.candidate)
-        assertTrue(result.protected)
+        assertTrue(result.isProtected)
     }
 
     @Test
