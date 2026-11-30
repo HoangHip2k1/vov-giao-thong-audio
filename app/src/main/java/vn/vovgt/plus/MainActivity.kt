@@ -98,7 +98,15 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab(val label: String) { LIVE("Trực tiếp"), SCHEDULE("Lịch phát"), VOV("VOV"), DOWNLOADS("Tải xuống"), JOURNAL("Nhật ký"), ACCOUNT("Tài khoản") }
+private enum class Tab(val label: String, val navLabel: String) {
+    LIVE("Trực tiếp", "Nghe"),
+    SCHEDULE("Lịch phát", "Lịch"),
+    VOV("VOV", "VOV"),
+    DOWNLOADS("Tải xuống", "Tải"),
+    JOURNAL("Nhật ký", ""),
+    ACCOUNT("Tài khoản", ""),
+    MORE("Tiện ích", "Thêm")
+}
 private data class QueuedMedia(val url: String, val title: String)
 
 @Composable
@@ -117,6 +125,7 @@ private fun VovPlusApp(player: MediaController?) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val report: (String) -> Unit = { scope.launch { snackbar.showSnackbar(it) } }
+
     val download: (String, String) -> Unit = { url, title ->
         when {
             !VovData.validHls(url) -> report("Đường dẫn tải không hợp lệ. Chỉ hỗ trợ HTTPS .m3u8")
@@ -130,15 +139,20 @@ private fun VovPlusApp(player: MediaController?) {
                 OfflineStore.enqueue(context, url, title)
                 selectTab(Tab.DOWNLOADS)
                 report("Đã thêm vào danh sách tải. Bạn có thể thoát màn hình ứng dụng.")
-            } catch (ex: Exception) { report(ex.message ?: "Không thể bắt đầu tải") }
+            } catch (ex: Exception) {
+                report(ex.message ?: "Không thể bắt đầu tải")
+            }
         }
     }
+
     val listen: (String, String) -> Unit = { url, title ->
         val parsedUri = Uri.parse(url)
         val isLocal = parsedUri.scheme == "content" || parsedUri.scheme == "file"
-        if (!isLocal && !VovData.validPlayback(url)) report("Link phát không hợp lệ")
-        else if (player == null) report("Đang kết nối bộ phát âm thanh, thử lại sau.")
-        else try {
+        if (!isLocal && !VovData.validPlayback(url)) {
+            report("Link phát không hợp lệ")
+        } else if (player == null) {
+            report("Đang kết nối bộ phát âm thanh, thử lại sau.")
+        } else try {
             val localMime = if (parsedUri.scheme == "content") context.contentResolver.getType(parsedUri).orEmpty() else ""
             val mimeType = when {
                 url.substringBefore('?').endsWith(".m3u8", true) -> MimeTypes.APPLICATION_M3U8
@@ -154,56 +168,160 @@ private fun VovPlusApp(player: MediaController?) {
             player.prepare()
             player.play()
             report("Đang mở: $title")
-        } catch (ex: Exception) { report(ex.message ?: "Không thể phát luồng âm thanh") }
+        } catch (ex: Exception) {
+            report(ex.message ?: "Không thể phát luồng âm thanh")
+        }
     }
+
     val colors = if (dark) darkColorScheme(
-        primary = Cyan, onPrimary = Deep, background = Color(0xFF101827),
-        surface = Color(0xFF1A2638), onSurface = Color(0xFFEAF1FC),
-        onBackground = Color(0xFFEAF1FC), secondary = Cyan
+        primary = Cyan,
+        onPrimary = Deep,
+        primaryContainer = Color(0xFF17384A),
+        onPrimaryContainer = Color(0xFFDDF7FC),
+        secondary = Cyan,
+        background = Color(0xFF0D1522),
+        surface = Color(0xFF151F2E),
+        surfaceVariant = Color(0xFF202D3E),
+        onSurface = Color(0xFFEAF1FC),
+        onSurfaceVariant = Color(0xFFB0BDCC),
+        onBackground = Color(0xFFEAF1FC)
     ) else lightColorScheme(
-        primary = Royal, secondary = Cyan, background = Background,
-        surface = Color.White, onSurface = TextDark, onBackground = TextDark
+        primary = Royal,
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFE4EEFF),
+        onPrimaryContainer = Deep,
+        secondary = Cyan,
+        background = Color(0xFFF3F6FB),
+        surface = Color.White,
+        surfaceVariant = Color(0xFFEDF2F8),
+        onSurface = TextDark,
+        onSurfaceVariant = TextMuted,
+        onBackground = TextDark
     )
+
+    val navigationTabs = listOf(Tab.LIVE, Tab.SCHEDULE, Tab.VOV, Tab.DOWNLOADS, Tab.MORE)
+    val isMoreSection = selectedTab == Tab.MORE || selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT
+    val headerSubtitle = when (selectedTab) {
+        Tab.LIVE -> "RADIO TRỰC TIẾP"
+        Tab.SCHEDULE -> "LỊCH PHÁT & NGHE LẠI"
+        Tab.VOV -> "VOV NGHE & XEM LẠI"
+        Tab.DOWNLOADS -> "QUẢN LÝ NỘI DUNG OFFLINE"
+        Tab.JOURNAL -> "LỊCH SỬ TÁC VỤ"
+        Tab.ACCOUNT -> "ĐĂNG NHẬP VOV MEDIA"
+        Tab.MORE -> "CÔNG CỤ & TIỆN ÍCH"
+    }
+
     MaterialTheme(colorScheme = colors) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             snackbarHost = { SnackbarHost(snackbar) },
             topBar = {
                 Row(
-                    modifier = Modifier.fillMaxWidth().background(Deep)
-                        .padding(start = 20.dp, end = 14.dp, top = 18.dp, bottom = 16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Brush.linearGradient(listOf(Deep, Color(0xFF173453))))
+                        .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(Modifier.size(46.dp).background(Cyan, RoundedCornerShape(15.dp)), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.Radio, contentDescription = null, tint = Deep, modifier = Modifier.size(29.dp))
+                    if (selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT) {
+                        IconButton(onClick = { selectTab(Tab.MORE) }) {
+                            Icon(Icons.Default.ArrowBack, contentDescription = "Quay lại tiện ích", tint = Color.White)
+                        }
                     }
-                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        Modifier
+                            .size(44.dp)
+                            .background(Cyan, RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Radio, contentDescription = null, tint = Deep, modifier = Modifier.size(27.dp))
+                    }
+                    Spacer(Modifier.width(11.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("VOV GIAO THÔNG+", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold)
-                        Text("RADIO  •  REPLAY  •  OFFLINE", color = Cyan, fontSize = 10.sp, letterSpacing = 1.3.sp)
+                        Text(
+                            "VOV GIAO THÔNG+",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = .35.sp,
+                            maxLines = 1
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            headerSubtitle,
+                            color = Cyan,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.05.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                    IconButton(onClick = { dark = !dark; prefs.edit().putBoolean("dark", dark).apply() }) {
-                        Icon(if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            contentDescription = "Chuyển chế độ sáng tối", tint = Color.White)
+                    Surface(color = Color.White.copy(alpha = .09f), shape = CircleShape) {
+                        IconButton(
+                            onClick = {
+                                dark = !dark
+                                prefs.edit().putBoolean("dark", dark).apply()
+                            },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                contentDescription = "Chuyển chế độ sáng tối",
+                                tint = Color.White,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                     }
                 }
             },
             bottomBar = {
-                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                    Tab.entries.forEach { tab ->
-                        val icon = when (tab) {
-                            Tab.SCHEDULE -> Icons.Default.EventNote
-                            Tab.LIVE -> Icons.Default.Podcasts
-                            Tab.DOWNLOADS -> Icons.Default.Download
-                            Tab.JOURNAL -> Icons.Default.History
-                            Tab.VOV -> Icons.Default.Public
-                            Tab.ACCOUNT -> Icons.Default.PersonOutline
+                Column {
+                    // Keep the player in Scaffold's reserved bottom area so it never covers tab content.
+                    if (player != null) PlayerStrip(player)
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 8.dp
+                    ) {
+                        navigationTabs.forEach { tab ->
+                            val icon = when (tab) {
+                                Tab.LIVE -> Icons.Default.Podcasts
+                                Tab.SCHEDULE -> Icons.Default.EventNote
+                                Tab.VOV -> Icons.Default.Public
+                                Tab.DOWNLOADS -> Icons.Default.Download
+                                Tab.MORE -> Icons.Default.MoreHoriz
+                                else -> Icons.Default.MoreHoriz
+                            }
+                            val selected = if (tab == Tab.MORE) isMoreSection else selectedTab == tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { selectTab(tab) },
+                                icon = {
+                                    Icon(
+                                        icon,
+                                        contentDescription = tab.label,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        tab.navLabel,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
+                                alwaysShowLabel = true,
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            )
                         }
-                        NavigationBarItem(
-                            selected = selectedTab == tab, onClick = { selectTab(tab) },
-                            icon = { Icon(icon, contentDescription = null) },
-                            label = { Text(tab.label, fontSize = 11.sp) }
-                        )
                     }
                 }
             }
@@ -211,45 +329,126 @@ private fun VovPlusApp(player: MediaController?) {
             Column(Modifier.fillMaxSize().padding(insets)) {
                 Box(Modifier.weight(1f)) {
                     Tab.entries.filter { it in visitedTabs }.forEach { tab ->
-                        Box(Modifier.then(if (selectedTab == tab) Modifier.fillMaxSize() else Modifier.size(0.dp)).clipToBounds()) {
+                        Box(
+                            Modifier
+                                .then(if (selectedTab == tab) Modifier.fillMaxSize() else Modifier.size(0.dp))
+                                .clipToBounds()
+                        ) {
                             when (tab) {
-                        Tab.SCHEDULE -> ScheduleScreen(
-                            onListen = listen, onDownload = download, report = report,
-                            onCopy = { url ->
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("VOV replay URL", url))
-                                report("Đã sao chép link phát lại")
-                            }
-                        )
-                        Tab.LIVE -> LiveScreen(onListen = listen)
-                        Tab.DOWNLOADS -> DownloadsScreen(onListen = listen, report = report, active = selectedTab == tab)
-                        Tab.JOURNAL -> JournalScreen(active = selectedTab == tab)
-                        Tab.VOV -> VovArchiveBrowserScreen(report = report, active = selectedTab == tab)
-                        Tab.ACCOUNT -> AccountScreen(
-                            active = selectedTab == tab,
-                            confirmed = confirmedSession,
-                            onConfirmed = {
-                                confirmedSession = true
-                                prefs.edit().putBoolean("session_confirmed", true).apply()
-                                report("Đã ghi nhận phiên VOV Media. Quyền tải sẽ được máy chủ kiểm tra.")
-                                pending?.let { item ->
-                                    pending = null
-                                    download(item.url, item.title)
-                                }
-                            },
-                            onLogout = {
-                                confirmedSession = false
-                                prefs.edit().putBoolean("session_confirmed", false).apply()
-                                CookieManager.getInstance().removeAllCookies(null)
-                                CookieManager.getInstance().flush()
-                                report("Đã xóa phiên đăng nhập trên thiết bị")
-                            }, report = report
-                        )
+                                Tab.SCHEDULE -> ScheduleScreen(
+                                    onListen = listen,
+                                    onDownload = download,
+                                    report = report,
+                                    onCopy = { url ->
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("VOV replay URL", url))
+                                        report("Đã sao chép link phát lại")
+                                    }
+                                )
+                                Tab.LIVE -> LiveScreen(onListen = listen)
+                                Tab.DOWNLOADS -> DownloadsScreen(
+                                    onListen = listen,
+                                    report = report,
+                                    active = selectedTab == tab
+                                )
+                                Tab.JOURNAL -> JournalScreen(active = selectedTab == tab)
+                                Tab.VOV -> VovArchiveBrowserScreen(report = report, active = selectedTab == tab)
+                                Tab.ACCOUNT -> AccountScreen(
+                                    active = selectedTab == tab,
+                                    confirmed = confirmedSession,
+                                    onConfirmed = {
+                                        confirmedSession = true
+                                        prefs.edit().putBoolean("session_confirmed", true).apply()
+                                        report("Đã ghi nhận phiên VOV Media. Quyền tải sẽ được máy chủ kiểm tra.")
+                                        pending?.let { item ->
+                                            pending = null
+                                            download(item.url, item.title)
+                                        }
+                                    },
+                                    onLogout = {
+                                        confirmedSession = false
+                                        prefs.edit().putBoolean("session_confirmed", false).apply()
+                                        CookieManager.getInstance().removeAllCookies(null)
+                                        CookieManager.getInstance().flush()
+                                        report("Đã xóa phiên đăng nhập trên thiết bị")
+                                    },
+                                    report = report
+                                )
+                                Tab.MORE -> MoreScreen(
+                                    onJournal = { selectTab(Tab.JOURNAL) },
+                                    onAccount = { selectTab(Tab.ACCOUNT) }
+                                )
                             }
                         }
                     }
                 }
-                if (player != null) PlayerStrip(player)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MoreScreen(onJournal: () -> Unit, onAccount: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        SectionTitle("Tiện ích", "Các khu vực bổ sung của VOV Giao thông+")
+        GlassCard(modifier = Modifier.clickable(onClick = onJournal)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(46.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("Nhật ký hoạt động", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Theo dõi lịch sử tải xuống và các sự kiện trong ứng dụng",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+                Icon(Icons.Default.ChevronRight, contentDescription = "Mở nhật ký", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        GlassCard(modifier = Modifier.clickable(onClick = onAccount)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(46.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.PersonOutline, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("Tài khoản VOV Media", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Đăng nhập và quản lý phiên truy cập nội dung",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+                Icon(Icons.Default.ChevronRight, contentDescription = "Mở tài khoản", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        GlassCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.TipsAndUpdates, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("Mẹo sử dụng", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Dùng thanh điều hướng phía dưới để chuyển nhanh giữa nghe trực tiếp, lịch phát, VOV và tải xuống.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
             }
         }
     }
