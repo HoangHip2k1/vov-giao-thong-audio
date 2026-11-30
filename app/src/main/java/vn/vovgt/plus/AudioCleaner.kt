@@ -136,7 +136,7 @@ internal data class SongFrameDecision(
     val confidence: Int,
     val vocal: Boolean,
     val instrumental: Boolean,
-    val protected: Boolean
+    val isProtected: Boolean
 )
 
 internal object SongFrameClassifier {
@@ -193,7 +193,7 @@ internal object SongFrameClassifier {
             confidence = (rawConfidence * 100f).toInt().coerceIn(1, 99),
             vocal = vocalCandidate,
             instrumental = instrumentalCandidate,
-            protected = cueProtected || backgroundBedProtected
+            isProtected = cueProtected || backgroundBedProtected
         )
     }
 }
