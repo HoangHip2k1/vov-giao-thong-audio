@@ -842,6 +842,7 @@ private object AudioCleanerEngine {
             var sourceFrameCursor = 0L
             var activeInterval = -1
             val fadeMs = 12L
+            val channelFrame = FloatArray(targetChannels)
             AudioPcmDecoder.decode(context, sourceUri, { samples, sampleRate, channels ->
                 require(sampleRate == info.sampleRate && channels == info.channels) {
                     "Định dạng âm thanh thay đổi trong quá trình giải mã."
@@ -858,17 +859,12 @@ private object AudioCleanerEngine {
                     }
                     val interval = keepIntervals.getOrNull(activeInterval)
                     if (interval != null && timeMs >= interval.first && timeMs < interval.second) {
-                        if (activeInterval < 0) {
-                            activeInterval = 0
-                            resampler.reset()
-                        }
                         val fromStart = timeMs - interval.first
                         val toEnd = interval.second - timeMs
                         val gain = min(
                             1f,
                             min(fromStart.toFloat() / fadeMs.toFloat(), toEnd.toFloat() / fadeMs.toFloat())
                         ).coerceIn(0f, 1f)
-                        val channelFrame = FloatArray(targetChannels)
                         for (channel in 0 until targetChannels) {
                             channelFrame[channel] =
                                 (samples[frameIndex * channels + channel].toFloat() / 32768f) * gain
@@ -981,20 +977,22 @@ private object AudioCleanerEngine {
     ): List<AudioCutSegment> {
         val groups = mutableListOf<MutableList<AudioFrameScores>>()
         var current: MutableList<AudioFrameScores>? = null
+        var lastCandidateEndMs = -1L
         for (frame in frames) {
             val protectedMusic = max(frame.background, max(frame.theme, frame.jingle)) >= 0.16f
             val songCandidate =
                 (frame.song >= 0.18f || (frame.singing >= 0.24f && frame.music >= 0.10f)) &&
                     !protectedMusic
-            if (!songCandidate) {
+            if (songCandidate) {
+                if (current == null || frame.startMs - lastCandidateEndMs > 2500L) {
+                    current = mutableListOf()
+                    groups += current
+                }
+                current.add(frame)
+                lastCandidateEndMs = frame.endMs
+            } else if (current != null && frame.startMs - lastCandidateEndMs > 2500L) {
                 current = null
-                continue
             }
-            if (current == null || frame.startMs - (current.lastOrNull()?.endMs ?: 0L) > 1100L) {
-                current = mutableListOf()
-                groups += current
-            }
-            current.add(frame)
         }
         return groups.mapNotNull { group ->
             val start = (group.first().startMs - 250L).coerceAtLeast(0L)
@@ -1176,7 +1174,8 @@ private class InterleavedResampler(
     private val channels: Int,
     private val onFrame: (FloatArray) -> Unit
 ) {
-    private var previous = FloatArray(channels)
+    private val previous = FloatArray(channels)
+    private val output = FloatArray(channels)
     private var hasPrevious = false
     private var phase = 0.0
     private val ratio = targetRate.toDouble() / sourceRate.toDouble()
@@ -1188,22 +1187,21 @@ private class InterleavedResampler(
 
     fun accept(frame: FloatArray) {
         if (!hasPrevious) {
-            previous = frame.copyOf()
+            for (channel in 0 until channels) previous[channel] = frame[channel]
             hasPrevious = true
-            onFrame(frame.copyOf())
+            onFrame(previous)
             return
         }
         phase += ratio
         while (phase >= 1.0) {
             val fraction = (1.0 - (phase - 1.0) / ratio).coerceIn(0.0, 1.0).toFloat()
-            val output = FloatArray(channels)
             for (channel in 0 until channels) {
                 output[channel] = previous[channel] + (frame[channel] - previous[channel]) * fraction
             }
             onFrame(output)
             phase -= 1.0
         }
-        previous = frame.copyOf()
+        for (channel in 0 until channels) previous[channel] = frame[channel]
     }
 }
 
