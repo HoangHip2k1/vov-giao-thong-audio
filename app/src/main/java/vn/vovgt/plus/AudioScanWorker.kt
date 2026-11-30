@@ -134,7 +134,7 @@ class AudioScanWorker(
                 }
             }
             val resultFile = AudioScanResultStore.save(applicationContext, result, id)
-            updateNotification("Đã phân tích xong \${sourceName.ifBlank { "bản ghi âm" }}")
+            updateNotification("Đã phân tích xong " + sourceName.ifBlank { "bản ghi âm" })
             Result.success(
                 workDataOf(AudioScanContract.KEY_RESULT_FILE to resultFile.absolutePath)
             )
