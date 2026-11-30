@@ -61,6 +61,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,6 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -99,6 +101,10 @@ import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.workDataOf
 
 internal data class AudioCutSegment(
     val id: String = UUID.randomUUID().toString(),
@@ -127,7 +133,7 @@ private data class AudioTrackInfo(
     val channels: Int
 )
 
-private data class AudioScanResult(
+internal data class AudioScanResult(
     val durationMs: Long,
     val waveform: List<Float>,
     val segments: List<AudioCutSegment>,
@@ -150,19 +156,121 @@ internal fun AudioCleanerScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var sourceUri by remember { mutableStateOf<Uri?>(null) }
-    var sourceName by remember { mutableStateOf("") }
+    val scanPrefs = remember(context) {
+        context.getSharedPreferences(AudioScanContract.PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    var sourceUri by remember {
+        mutableStateOf(scanPrefs.getString(AudioScanContract.KEY_SOURCE_URI, null)?.let(Uri::parse))
+    }
+    var sourceName by remember {
+        mutableStateOf(scanPrefs.getString(AudioScanContract.KEY_SOURCE_NAME, "").orEmpty())
+    }
     var scanResult by remember { mutableStateOf<AudioScanResult?>(null) }
     var segments by remember { mutableStateOf<List<AudioCutSegment>>(emptyList()) }
-    var scanBusy by remember { mutableStateOf(false) }
+    var scanWorkId by remember {
+        mutableStateOf(scanPrefs.getString(AudioScanContract.KEY_WORK_ID, null))
+    }
+    var scanBusy by remember { mutableStateOf(scanWorkId != null) }
     var exportBusy by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(0f) }
-    var progressLabel by remember { mutableStateOf("") }
+    var progressLabel by remember { mutableStateOf(if (scanWorkId != null) "Đang khôi phục tác vụ phân tích…" else "") }
     var errorMessage by remember { mutableStateOf("") }
     var showManualDialog by remember { mutableStateOf(false) }
     var manualStart by remember { mutableStateOf("00:00") }
     var manualEnd by remember { mutableStateOf("00:15") }
     var exportResult by remember { mutableStateOf<AudioExportResult?>(null) }
+
+    LaunchedEffect(Unit) {
+        val savedResultPath = scanPrefs.getString(AudioScanContract.KEY_RESULT_FILE, null)
+        if (savedResultPath != null && scanWorkId == null) {
+            val restored = withContext(Dispatchers.IO) {
+                AudioScanResultStore.read(savedResultPath)
+            }
+            if (restored != null) {
+                scanResult = restored
+                segments = restored.segments
+                progress = 1f
+                progressLabel = "Đã khôi phục kết quả phân tích trước đó."
+            } else {
+                scanPrefs.edit().remove(AudioScanContract.KEY_RESULT_FILE).apply()
+            }
+        }
+    }
+
+    LaunchedEffect(scanWorkId) {
+        val workIdText = scanWorkId ?: return@LaunchedEffect
+        val workId = runCatching { UUID.fromString(workIdText) }.getOrNull()
+        if (workId == null) {
+            scanPrefs.edit().remove(AudioScanContract.KEY_WORK_ID).apply()
+            scanWorkId = null
+            scanBusy = false
+            errorMessage = "Không tìm thấy mã tác vụ phân tích. Vui lòng quét lại."
+            return@LaunchedEffect
+        }
+        val workManager = WorkManager.getInstance(context)
+        while (true) {
+            val info = try {
+                withContext(Dispatchers.IO) { workManager.getWorkInfoById(workId).get() }
+            } catch (exception: Exception) {
+                null
+            }
+            if (info == null) {
+                scanBusy = false
+                scanPrefs.edit().remove(AudioScanContract.KEY_WORK_ID).apply()
+                scanWorkId = null
+                errorMessage = "Không thể khôi phục trạng thái phân tích. Vui lòng thử lại."
+                return@LaunchedEffect
+            }
+            progress = info.progress.getFloat(AudioScanContract.KEY_PROGRESS, progress).coerceIn(0f, 1f)
+            progressLabel = info.progress.getString(AudioScanContract.KEY_PROGRESS_LABEL)
+                ?: if (info.state == androidx.work.WorkInfo.State.ENQUEUED) "Đang chờ chạy phân tích…" else "Đang phân tích âm thanh…"
+            when (info.state) {
+                androidx.work.WorkInfo.State.SUCCEEDED -> {
+                    val resultPath = info.outputData.getString(AudioScanContract.KEY_RESULT_FILE)
+                    val restored = if (resultPath != null) {
+                        withContext(Dispatchers.IO) { AudioScanResultStore.read(resultPath) }
+                    } else null
+                    if (restored != null) {
+                        scanResult = restored
+                        segments = restored.segments
+                        progress = 1f
+                        progressLabel = "Đã hoàn tất quét."
+                        scanPrefs.edit()
+                            .putString(AudioScanContract.KEY_RESULT_FILE, resultPath)
+                            .remove(AudioScanContract.KEY_WORK_ID)
+                            .apply()
+                        report("AI đã quét xong bản ghi: ${restored.segments.size} đoạn nghi là bài hát.")
+                    } else {
+                        errorMessage = "Tác vụ đã kết thúc nhưng không đọc được kết quả. Vui lòng quét lại."
+                        scanPrefs.edit().remove(AudioScanContract.KEY_WORK_ID).apply()
+                    }
+                    scanBusy = false
+                    scanWorkId = null
+                    return@LaunchedEffect
+                }
+                androidx.work.WorkInfo.State.FAILED -> {
+                    errorMessage = info.outputData.getString(AudioScanContract.KEY_ERROR)
+                        ?: "Phân tích AI không hoàn tất. Vui lòng thử lại."
+                    scanBusy = false
+                    scanPrefs.edit().remove(AudioScanContract.KEY_WORK_ID).apply()
+                    scanWorkId = null
+                    report(errorMessage)
+                    return@LaunchedEffect
+                }
+                androidx.work.WorkInfo.State.CANCELLED -> {
+                    errorMessage = "Tác vụ phân tích đã bị hủy. Bạn có thể bắt đầu quét lại."
+                    scanBusy = false
+                    scanPrefs.edit().remove(AudioScanContract.KEY_WORK_ID).apply()
+                    scanWorkId = null
+                    return@LaunchedEffect
+                }
+                else -> {
+                    scanBusy = true
+                    delay(750L)
+                }
+            }
+        }
+    }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -176,6 +284,11 @@ internal fun AudioCleanerScreen(
             } catch (_: Exception) { }
             sourceUri = uri
             sourceName = queryAudioName(context, uri)
+            scanPrefs.edit()
+                .putString(AudioScanContract.KEY_SOURCE_URI, uri.toString())
+                .putString(AudioScanContract.KEY_SOURCE_NAME, sourceName)
+                .remove(AudioScanContract.KEY_RESULT_FILE)
+                .apply()
             scanResult = null
             segments = emptyList()
             exportResult = null
@@ -311,29 +424,29 @@ internal fun AudioCleanerScreen(
                     Button(
                         onClick = {
                             val uri = sourceUri ?: return@Button
+                            val request = OneTimeWorkRequestBuilder<AudioScanWorker>()
+                                .setInputData(
+                                    workDataOf(
+                                        AudioScanContract.KEY_SOURCE_URI to uri.toString(),
+                                        AudioScanContract.KEY_SOURCE_NAME to sourceName
+                                    )
+                                )
+                                .build()
+                            scanPrefs.edit()
+                                .putString(AudioScanContract.KEY_WORK_ID, request.id.toString())
+                                .remove(AudioScanContract.KEY_RESULT_FILE)
+                                .apply()
+                            scanWorkId = request.id.toString()
                             scanBusy = true
                             exportResult = null
                             errorMessage = ""
                             progress = 0f
                             progressLabel = "Đang chuẩn bị mô hình AI…"
-                            scope.launch {
-                                try {
-                                    val result = AudioCleanerEngine.scan(context, uri) { value, label ->
-                                        progress = value.coerceIn(0f, 1f)
-                                        progressLabel = label
-                                    }
-                                    scanResult = result
-                                    segments = result.segments
-                                    progress = 1f
-                                    progressLabel = "Đã hoàn tất quét."
-                                    report("AI đã quét xong bản ghi: ${result.segments.size} đoạn nghi là bài hát.")
-                                } catch (exception: Exception) {
-                                    errorMessage = exception.message ?: "Không thể phân tích tệp âm thanh."
-                                    report(errorMessage)
-                                } finally {
-                                    scanBusy = false
-                                }
-                            }
+                            WorkManager.getInstance(context).enqueueUniqueWork(
+                                AudioScanContract.UNIQUE_WORK_NAME,
+                                ExistingWorkPolicy.REPLACE,
+                                request
+                            )
                         },
                         enabled = !scanBusy && !exportBusy,
                         modifier = Modifier.fillMaxWidth()
@@ -728,7 +841,7 @@ private fun AudioWaveform(
     }
 }
 
-private object AudioCleanerEngine {
+internal object AudioCleanerEngine {
     private const val MODEL_URL =
         "https://huggingface.co/litert-community/MediaPipe-AudioClassifier-YAMNet/resolve/main/yamnet.tflite"
     private const val MODEL_SHA256 =
