@@ -903,7 +903,7 @@ private fun AudioCutSegmentCard(
                         fontSize = 13.sp
                     )
                     Text(
-                        if (segment.manual) "Thêm thủ công" else "AI nhận diện · ${segment.confidence}% phù hợp",
+                        if (segment.manual) "Thêm thủ công" else "Điểm tín hiệu AI · ${segment.confidence}/100 (không phải xác suất)",
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
