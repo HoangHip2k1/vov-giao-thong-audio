@@ -116,7 +116,7 @@ internal data class AudioCutSegment(
     val manual: Boolean = false
 )
 
-private data class AudioFrameScores(
+internal data class AudioFrameScores(
     val startMs: Long,
     val endMs: Long,
     val song: Float,
@@ -125,8 +125,78 @@ private data class AudioFrameScores(
     val background: Float,
     val theme: Float,
     val jingle: Float,
-    val speech: Float
+    val speech: Float,
+    val vocalMusic: Float = 0f,
+    val acapella: Float = 0f
 )
+
+internal data class SongFrameDecision(
+    val candidate: Boolean,
+    val highConfidence: Boolean,
+    val confidence: Int,
+    val vocal: Boolean,
+    val instrumental: Boolean,
+    val protected: Boolean
+)
+
+internal object SongFrameClassifier {
+    fun classify(frame: AudioFrameScores): SongFrameDecision {
+        val strongVocal = frame.song >= 0.16f ||
+            frame.singing >= 0.24f ||
+            frame.vocalMusic >= 0.24f ||
+            frame.acapella >= 0.20f
+
+        val cueProtected = maxOf(frame.theme, frame.jingle) >= 0.30f
+        val backgroundBedProtected =
+            frame.background >= 0.25f &&
+            frame.speech >= 0.35f &&
+            !strongVocal &&
+            frame.song < 0.06f
+
+        val vocalCandidate =
+            frame.music >= 0.30f &&
+            (frame.song >= 0.06f ||
+                frame.singing >= 0.10f ||
+                frame.vocalMusic >= 0.10f ||
+                frame.acapella >= 0.10f)
+
+        val instrumentalCandidate =
+            frame.music >= 0.72f &&
+            frame.speech <= 0.22f &&
+            frame.background < 0.45f
+
+        val candidate = (frame.song >= 0.08f || vocalCandidate || instrumentalCandidate) &&
+            !cueProtected &&
+            !backgroundBedProtected
+
+        val highConfidence = candidate && (
+            frame.song >= 0.16f ||
+                (frame.singing >= 0.24f && frame.music >= 0.45f) ||
+                (frame.vocalMusic >= 0.25f && frame.music >= 0.45f) ||
+                (frame.acapella >= 0.20f && frame.music >= 0.45f) ||
+                (instrumentalCandidate &&
+                    frame.music >= 0.90f &&
+                    frame.speech <= 0.12f &&
+                    frame.background <= 0.20f)
+            )
+
+        val rawConfidence = maxOf(
+            frame.song * 1.15f,
+            frame.singing,
+            frame.vocalMusic,
+            frame.acapella,
+            if (instrumentalCandidate) frame.music * 0.72f else 0f
+        )
+        return SongFrameDecision(
+            candidate = candidate,
+            highConfidence = highConfidence,
+            confidence = (rawConfidence * 100f).toInt().coerceIn(1, 99),
+            vocal = vocalCandidate,
+            instrumental = instrumentalCandidate,
+            protected = cueProtected || backgroundBedProtected
+        )
+    }
+}
 
 private data class AudioTrackInfo(
     val durationMs: Long,
@@ -134,7 +204,8 @@ private data class AudioTrackInfo(
     val channels: Int,
     val timestampGapCount: Int = 0,
     val timestampGapMs: Long = 0L,
-    val timestampResetCount: Int = 0
+    val timestampResetCount: Int = 0,
+    val mimeType: String = ""
 )
 
 internal data class AudioScanResult(
@@ -149,6 +220,18 @@ internal data class AudioScanResult(
     val maxSingingScore: Float = 0f,
     val maxMusicScore: Float = 0f,
     val maxBackgroundScore: Float = 0f,
+    val maxSpeechScore: Float = 0f,
+    val maxThemeScore: Float = 0f,
+    val maxJingleScore: Float = 0f,
+    val maxVocalMusicScore: Float = 0f,
+    val maxAcapellaScore: Float = 0f,
+    val highConfidenceFrames: Int = 0,
+    val vocalCandidateFrames: Int = 0,
+    val instrumentalCandidateFrames: Int = 0,
+    val protectedFrames: Int = 0,
+    val sourceUri: String = "",
+    val sourceName: String = "",
+    val sourceMimeType: String = "",
     val timestampGapCount: Int = 0,
     val timestampGapMs: Long = 0L,
     val timestampResetCount: Int = 0
@@ -199,11 +282,11 @@ internal fun AudioCleanerScreen(
             val restored = withContext(Dispatchers.IO) {
                 AudioScanResultStore.read(savedResultPath)
             }
-            if (restored != null) {
+            if (restored != null && restored.sourceUri == sourceUri?.toString()) {
                 scanResult = restored
                 segments = restored.segments
                 progress = 1f
-                progressLabel = "Đã khôi phục kết quả phân tích trước đó."
+                progressLabel = "Đã khôi phục kết quả của tệp này."
             } else {
                 scanPrefs.edit().remove(AudioScanContract.KEY_RESULT_FILE).apply()
             }
@@ -243,7 +326,7 @@ internal fun AudioCleanerScreen(
                     val restored = if (resultPath != null) {
                         withContext(Dispatchers.IO) { AudioScanResultStore.read(resultPath) }
                     } else null
-                    if (restored != null) {
+                    if (restored != null && restored.sourceUri == sourceUri?.toString()) {
                         scanResult = restored
                         segments = restored.segments
                         progress = 1f
@@ -376,7 +459,7 @@ internal fun AudioCleanerScreen(
                     Text("1. Chọn bản ghi âm", fontWeight = FontWeight.Bold)
                 }
                 Text(
-                    "Hỗ trợ tệp âm thanh MP3, M4A, AAC, FLAC và WAV nếu Android có bộ giải mã tương ứng.",
+                    "Hỗ trợ MP3, MP4 có luồng âm thanh, M4A, AAC, FLAC và WAV. MP4 chỉ lấy luồng âm thanh.",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -397,7 +480,7 @@ internal fun AudioCleanerScreen(
                             Text("Nghe bản gốc")
                         }
                         OutlinedButton(
-                            onClick = { filePicker.launch(arrayOf("audio/*")) },
+                            onClick = { filePicker.launch(arrayOf("audio/*", "video/mp4")) },
                             enabled = !scanBusy && !exportBusy
                         ) {
                             Icon(Icons.Default.FolderOpen, contentDescription = null)
@@ -407,7 +490,7 @@ internal fun AudioCleanerScreen(
                     }
                 } else {
                     Button(
-                        onClick = { filePicker.launch(arrayOf("audio/*")) },
+                        onClick = { filePicker.launch(arrayOf("audio/*", "video/mp4")) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null)
@@ -456,7 +539,7 @@ internal fun AudioCleanerScreen(
                             progress = 0f
                             progressLabel = "Đang chuẩn bị mô hình AI…"
                             WorkManager.getInstance(context).enqueueUniqueWork(
-                                AudioScanContract.UNIQUE_WORK_NAME,
+                                AudioScanContract.uniqueWorkName(uri.toString()),
                                 ExistingWorkPolicy.REPLACE,
                                 request
                             )
@@ -556,7 +639,7 @@ internal fun AudioCleanerScreen(
             }
 
             Text(
-                "Chẩn đoán AI: ${result.framesAnalyzed} cửa sổ · ${result.candidateFrames} cửa sổ có tín hiệu nghi là bài hát · Song tối đa ${(result.maxSongScore * 100).toInt()}% · Singing tối đa ${(result.maxSingingScore * 100).toInt()}%" +
+                "Nguồn: ${result.sourceName} (${result.sourceMimeType}) · ${result.framesAnalyzed} cửa sổ · ${result.candidateFrames} cửa sổ nghi là bài hát · ${result.highConfidenceFrames} cửa sổ tin cậy cao · Song ${(result.maxSongScore * 100).toInt()}% · Singing ${(result.maxSingingScore * 100).toInt()}% · Vocal music ${(result.maxVocalMusicScore * 100).toInt()}% · Music ${(result.maxMusicScore * 100).toInt()}% · Speech ${(result.maxSpeechScore * 100).toInt()}%" +
                     if (result.timestampGapCount > 0) {
                         " · Đã hiệu chỉnh ${result.timestampGapCount} khoảng timestamp (${formatAudioTime(result.timestampGapMs)})"
                     } else {
@@ -594,7 +677,7 @@ internal fun AudioCleanerScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            "Đã phân tích ${result.framesAnalyzed} cửa sổ · Song cao nhất ${(result.maxSongScore * 100).toInt()}% · Singing ${(result.maxSingingScore * 100).toInt()}% · Music ${(result.maxMusicScore * 100).toInt()}% · Background music ${(result.maxBackgroundScore * 100).toInt()}%",
+                            "Đã phân tích ${result.framesAnalyzed} cửa sổ · Song ${(result.maxSongScore * 100).toInt()}% · Singing ${(result.maxSingingScore * 100).toInt()}% · Vocal music ${(result.maxVocalMusicScore * 100).toInt()}% · Music ${(result.maxMusicScore * 100).toInt()}% · Speech ${(result.maxSpeechScore * 100).toInt()}% · Background music ${(result.maxBackgroundScore * 100).toInt()}% · Theme ${(result.maxThemeScore * 100).toInt()}% · Jingle ${(result.maxJingleScore * 100).toInt()}%",
                             fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -907,6 +990,7 @@ internal object AudioCleanerEngine {
     suspend fun scan(
         context: Context,
         uri: Uri,
+        sourceName: String = "",
         onProgress: (Float, String) -> Unit
     ): AudioScanResult = withContext(Dispatchers.IO) {
         val model = ensureModel(context) { value ->
@@ -914,7 +998,9 @@ internal object AudioCleanerEngine {
         }
         val interpreter = Interpreter(
             model,
-            Interpreter.Options().setNumThreads(2)
+            Interpreter.Options()
+                .setNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
+                .setUseXNNPACK(true)
         )
         try {
             val scanner = YamnetStreamScanner(interpreter)
@@ -947,8 +1033,9 @@ internal object AudioCleanerEngine {
             val duration = info.durationMs.takeIf { it > 0L }
                 ?: scanner.timelineDurationUs / 1000L
             scanner.finish(duration * 1000L)
-            val segments = makeSongSegments(scanner.frames, duration)
             val frames = scanner.frames
+            val decisions = frames.map(SongFrameClassifier::classify)
+            val segments = makeSongSegments(frames, duration)
             postProgress(onProgress, 1f, "Hoàn tất phân tích.")
             AudioScanResult(
                 durationMs = duration,
@@ -957,11 +1044,23 @@ internal object AudioCleanerEngine {
                 sampleRate = info.sampleRate,
                 channels = info.channels,
                 framesAnalyzed = frames.size,
-                candidateFrames = frames.count { isSongCandidate(it) },
+                candidateFrames = decisions.count { it.candidate },
                 maxSongScore = frames.maxOfOrNull { it.song } ?: 0f,
                 maxSingingScore = frames.maxOfOrNull { it.singing } ?: 0f,
                 maxMusicScore = frames.maxOfOrNull { it.music } ?: 0f,
                 maxBackgroundScore = frames.maxOfOrNull { it.background } ?: 0f,
+                maxSpeechScore = frames.maxOfOrNull { it.speech } ?: 0f,
+                maxThemeScore = frames.maxOfOrNull { it.theme } ?: 0f,
+                maxJingleScore = frames.maxOfOrNull { it.jingle } ?: 0f,
+                maxVocalMusicScore = frames.maxOfOrNull { it.vocalMusic } ?: 0f,
+                maxAcapellaScore = frames.maxOfOrNull { it.acapella } ?: 0f,
+                highConfidenceFrames = decisions.count { it.highConfidence },
+                vocalCandidateFrames = decisions.count { it.vocal },
+                instrumentalCandidateFrames = decisions.count { it.instrumental },
+                protectedFrames = decisions.count { it.protected },
+                sourceUri = uri.toString(),
+                sourceName = sourceName,
+                sourceMimeType = info.mimeType,
                 timestampGapCount = info.timestampGapCount,
                 timestampGapMs = info.timestampGapMs,
                 timestampResetCount = info.timestampResetCount
@@ -1162,22 +1261,8 @@ internal object AudioCleanerEngine {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun isSongCandidate(frame: AudioFrameScores): Boolean {
-        val directSong = frame.song >= 0.10f
-        val sungMusic = frame.singing >= 0.18f && frame.music >= 0.06f
-        val strongSinging = frame.singing >= 0.30f
-        val corroboratedSong = frame.song >= 0.06f && frame.music >= 0.20f
-        val hasSongEvidence = directSong || sungMusic || strongSinging || corroboratedSong
-
-        val strongSongEvidence = frame.song >= 0.24f || frame.singing >= 0.32f
-        val protectedJingle = frame.jingle >= 0.25f
-        val protectedTheme = frame.theme >= 0.35f && !strongSongEvidence
-        val protectedBackgroundBed = frame.background >= 0.35f && !strongSongEvidence
-        return hasSongEvidence &&
-            !protectedJingle &&
-            !protectedTheme &&
-            !protectedBackgroundBed
-    }
+    private fun isSongCandidate(frame: AudioFrameScores): Boolean =
+        SongFrameClassifier.classify(frame).candidate
 
     private fun makeSongSegments(
         frames: List<AudioFrameScores>,
@@ -1186,29 +1271,38 @@ internal object AudioCleanerEngine {
         val groups = mutableListOf<MutableList<AudioFrameScores>>()
         var current: MutableList<AudioFrameScores>? = null
         var lastCandidateEndMs = -1L
-        for (frame in frames.sortedBy { it.startMs }) {
+        // Frames are emitted in source-timestamp order by the streaming decoder.
+        for (frame in frames) {
             if (isSongCandidate(frame)) {
-                if (current == null || frame.startMs - lastCandidateEndMs > 1_500L) {
+                if (current == null || frame.startMs - lastCandidateEndMs > 1_600L) {
                     current = mutableListOf()
                     groups += current
                 }
                 current.add(frame)
                 lastCandidateEndMs = max(lastCandidateEndMs, frame.endMs)
-            } else if (current != null && frame.startMs - lastCandidateEndMs > 1_500L) {
+            } else if (current != null && frame.startMs - lastCandidateEndMs > 1_600L) {
                 current = null
             }
         }
+
         return groups.mapNotNull { group ->
-            val start = (group.first().startMs - 300L).coerceAtLeast(0L)
-            val end = (group.maxOf { it.endMs } + 300L).coerceAtMost(durationMs)
-            if (end - start < 2_000L) return@mapNotNull null
-            val confidence = (group.map { max(it.song, it.singing) }.average() * 100.0)
-                .toInt().coerceIn(1, 99)
+            val start = (group.first().startMs - 320L).coerceAtLeast(0L)
+            val end = (group.maxOf { it.endMs } + 320L).coerceAtMost(durationMs)
+            // Keep short uncertain candidates visible for listening review instead of silently dropping them.
+            if (end - start < 900L) return@mapNotNull null
+
+            val decisions = group.map(SongFrameClassifier::classify)
+            val strongFrames = decisions.count { it.highConfidence }
+            val requiredStrongFrames = max(2, kotlin.math.ceil(group.size * 0.40).toInt())
+            val highConfidence = strongFrames >= requiredStrongFrames && end - start >= 2_000L
+            val confidence = decisions.map { it.confidence }.average().toInt().coerceIn(1, 99)
+
             AudioCutSegment(
                 startMs = start,
                 endMs = end,
                 confidence = confidence,
-                reason = "Bài hát"
+                reason = if (highConfidence) "Bài hát" else "Âm nhạc cần nghe kiểm tra",
+                enabled = highConfidence
             )
         }
     }
@@ -1298,7 +1392,8 @@ internal object AudioCleanerEngine {
 
 private class YamnetStreamScanner(private val interpreter: Interpreter) {
     private val window = FloatArray(15_600)
-    private val hopSize = 7_680
+    private val output = arrayOf(FloatArray(521))
+    private val hopSize = 10_240 // 0.64s hop; fewer model invocations while retaining overlap
     private var count = 0
     private var newSamplesSinceInference = 0
     private var windowStartUs = 0L
@@ -1358,7 +1453,6 @@ private class YamnetStreamScanner(private val interpreter: Interpreter) {
         get() = waveformBins.toList()
 
     private fun inferWindow(startUs: Long, actualEndUs: Long) {
-        val output = arrayOf(FloatArray(521))
         interpreter.run(window, output)
         val scores = output[0]
         val endUs = min(startUs + 975_000L, actualEndUs)
@@ -1372,7 +1466,9 @@ private class YamnetStreamScanner(private val interpreter: Interpreter) {
             background = scores[262],
             theme = scores[263],
             jingle = scores[264],
-            speech = scores[0]
+            speech = scores[0],
+            vocalMusic = scores[249],
+            acapella = scores[250]
         )
     }
 
@@ -1666,7 +1762,8 @@ private object AudioPcmDecoder {
             AudioTrackInfo(
                 durationMs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) / 1000L else 0L,
                 sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE),
-                channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+                mimeType = format.getString(MediaFormat.KEY_MIME).orEmpty()
             )
         } finally {
             extractor.release()
@@ -1816,7 +1913,8 @@ private object AudioPcmDecoder {
                 channels = channels,
                 timestampGapCount = timestampGapCount,
                 timestampGapMs = timestampGapTotalUs / 1000L,
-                timestampResetCount = timestampResetCount
+                timestampResetCount = timestampResetCount,
+                mimeType = mime
             )
         } finally {
             try { decoder?.stop() } catch (_: Exception) { }
