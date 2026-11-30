@@ -439,7 +439,7 @@ private fun MoreScreen(onJournal: () -> Unit, onAccount: () -> Unit) {
         }
         GlassCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.TipsAndUpdates, tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.Default.TipsAndUpdates, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(10.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text("Mẹo sử dụng", fontWeight = FontWeight.Bold)
