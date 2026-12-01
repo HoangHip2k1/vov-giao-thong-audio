@@ -13,6 +13,7 @@
         android:name=".VovApplication"
         android:label="VOV Giao thông+"
         android:allowBackup="false"
+        tools:replace="android:allowBackup,android:label"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
         android:theme="@style/Theme.VovPlus"
