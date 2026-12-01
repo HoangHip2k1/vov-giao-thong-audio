@@ -106,6 +106,7 @@ private enum class Tab(val label: String, val navLabel: String) {
     JOURNAL("Nhật ký", ""),
     ACCOUNT("Tài khoản", ""),
     CUTTER("Cắt nhạc", ""),
+    STORAGE("Kho tệp & sao lưu", ""),
     MORE("Tiện ích", "Thêm")
 }
 private data class QueuedMedia(val url: String, val title: String)
@@ -208,7 +209,7 @@ private fun VovPlusApp(player: MediaController?) {
     )
 
     val navigationTabs = listOf(Tab.LIVE, Tab.SCHEDULE, Tab.VOV, Tab.DOWNLOADS, Tab.MORE)
-    val isMoreSection = selectedTab == Tab.MORE || selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT || selectedTab == Tab.CUTTER
+    val isMoreSection = selectedTab == Tab.MORE || selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT || selectedTab == Tab.CUTTER || selectedTab == Tab.STORAGE
     val headerSubtitle = when (selectedTab) {
         Tab.LIVE -> "RADIO TRỰC TIẾP"
         Tab.SCHEDULE -> "LỊCH PHÁT & NGHE LẠI"
@@ -217,6 +218,7 @@ private fun VovPlusApp(player: MediaController?) {
         Tab.JOURNAL -> "LỊCH SỬ TÁC VỤ"
         Tab.ACCOUNT -> "ĐĂNG NHẬP VOV MEDIA"
         Tab.CUTTER -> "NHẬN DIỆN & LOẠI BỎ BÀI HÁT"
+        Tab.STORAGE -> "KHO FILE & SAO LƯU DỮ LIỆU"
         Tab.MORE -> "CÔNG CỤ & TIỆN ÍCH"
     }
 
@@ -232,7 +234,7 @@ private fun VovPlusApp(player: MediaController?) {
                         .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT || selectedTab == Tab.CUTTER) {
+                    if (selectedTab == Tab.JOURNAL || selectedTab == Tab.ACCOUNT || selectedTab == Tab.CUTTER || selectedTab == Tab.STORAGE) {
                         IconButton(onClick = { selectTab(Tab.MORE) }) {
                             Icon(Icons.Default.ArrowBack, contentDescription = "Quay lại tiện ích", tint = Color.White)
                         }
@@ -386,7 +388,13 @@ private fun VovPlusApp(player: MediaController?) {
                                 Tab.MORE -> MoreScreen(
                                     onJournal = { selectTab(Tab.JOURNAL) },
                                     onAccount = { selectTab(Tab.ACCOUNT) },
-                                    onAudioCleaner = { selectTab(Tab.CUTTER) }
+                                    onAudioCleaner = { selectTab(Tab.CUTTER) },
+                                    onDataManagement = { selectTab(Tab.STORAGE) }
+                                )
+                                Tab.STORAGE -> DataManagementScreen(
+                                    onListen = listen,
+                                    report = report,
+                                    active = selectedTab == tab
                                 )
                                 Tab.CUTTER -> AudioCleanerScreen(
                                     onPreview = { uri, title, positionMs ->
@@ -409,7 +417,12 @@ private fun VovPlusApp(player: MediaController?) {
 }
 
 @Composable
-private fun MoreScreen(onJournal: () -> Unit, onAccount: () -> Unit, onAudioCleaner: () -> Unit) {
+private fun MoreScreen(
+    onJournal: () -> Unit,
+    onAccount: () -> Unit,
+    onAudioCleaner: () -> Unit,
+    onDataManagement: () -> Unit
+) {
     Column(
         Modifier
             .fillMaxSize()
@@ -430,12 +443,32 @@ private fun MoreScreen(onJournal: () -> Unit, onAccount: () -> Unit, onAudioClea
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text("Audio Cleaner – Cắt nhạc", fontWeight = FontWeight.Bold)
                     Text(
-                        "Tự nhận diện bài hát, giữ nhạc nền và nhạc hiệu, xuất bản FLAC mới",
+                        "Tự nhận diện bài hát, giữ lời dẫn, xuất bản MP3 mới",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp
                     )
                 }
                 Icon(Icons.Default.ChevronRight, contentDescription = "Mở Audio Cleaner", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        GlassCard(modifier = Modifier.clickable(onClick = onDataManagement)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(46.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("Kho tệp & Sao lưu", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Quản lý file, xuất backup ZIP và khôi phục khi đổi hoặc reset điện thoại",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+                Icon(Icons.Default.ChevronRight, contentDescription = "Mở kho tệp và sao lưu", tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         GlassCard(modifier = Modifier.clickable(onClick = onJournal)) {

@@ -57,10 +57,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -86,6 +88,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import net.qiujuer.lame.Lame
 import org.tensorflow.lite.Interpreter
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -238,12 +241,158 @@ internal data class AudioScanResult(
 )
 
 internal data class AudioExportResult(
-    val audioUri: Uri,
-    val reportUri: Uri?,
+    val previewFile: File,
+    val sourceUri: Uri,
+    val sourceName: String,
+    val sourceMimeType: String,
     val fileName: String,
+    val reportText: String,
     val removedMs: Long,
-    val keptMs: Long
+    val keptMs: Long,
+    val timestampGapMs: Long = 0L,
+    val bitrateKbps: Int = Mp3OutputConfig.BITRATE_KBPS
 )
+
+internal enum class AudioSaveChoice {
+    BOTH,
+    EDITED_ONLY,
+    ORIGINAL_ONLY
+}
+
+internal data class AudioSaveSummary(
+    val savedFiles: List<String>,
+    val failures: List<String>
+)
+
+internal object Mp3OutputConfig {
+    const val BITRATE_KBPS = 192
+    private val lowerSampleRates = listOf(32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000)
+
+    fun sampleRateFor(inputSampleRate: Int): Int {
+        require(inputSampleRate >= 8_000) { "Tần số lấy mẫu dưới 8 kHz chưa được MP3 encoder hỗ trợ." }
+        return if (inputSampleRate >= 44_100) {
+            44_100
+        } else {
+            lowerSampleRates.firstOrNull { it <= inputSampleRate }
+                ?: error("Không tìm được tần số MP3 phù hợp cho nguồn âm thanh.")
+        }
+    }
+
+    fun bitrateFor(sampleRate: Int): Int = when {
+        sampleRate >= 32_000 -> 192
+        sampleRate >= 16_000 -> 160
+        else -> 64
+    }
+
+    // LAME's documented worst-case output buffer: 1.25 * samplesPerChannel + 7200.
+    // The Android wrapper's getMp3bufferSize(samples) calculation under-allocates for MPEG-1.
+    fun outputBufferSize(samplesPerChannel: Int): Int {
+        require(samplesPerChannel > 0) { "Số mẫu PCM phải lớn hơn 0." }
+        val size = (samplesPerChannel.toLong() * 5L + 3L) / 4L + 7_200L
+        require(size <= Int.MAX_VALUE) { "PCM buffer quá lớn để mã hóa MP3." }
+        return size.toInt()
+    }
+}
+
+internal object AudioTimelineCompactor {
+    fun overlapDurationUs(
+        gapStartUs: Long,
+        gapEndUs: Long,
+        keepIntervalsMs: List<Pair<Long, Long>>
+    ): Long {
+        if (gapEndUs <= gapStartUs) return 0L
+        return keepIntervalsMs.sumOf { (startMs, endMs) ->
+            val overlapStartUs = max(gapStartUs, startMs.coerceAtLeast(0L) * 1_000L)
+            val overlapEndUs = min(gapEndUs, endMs.coerceAtLeast(0L) * 1_000L)
+            (overlapEndUs - overlapStartUs).coerceAtLeast(0L)
+        }
+    }
+}
+
+internal object SongSegmentDetector {
+    private const val JOIN_GAP_MS = 1_600L
+    private const val EDGE_PADDING_MS = 320L
+    private const val MIN_SEGMENT_MS = 900L
+    private const val SPEECH_BARRIER_SCORE = 0.45f
+
+    fun detect(frames: List<AudioFrameScores>, durationMs: Long): List<AudioCutSegment> {
+        val ordered = frames.sortedBy { it.startMs }
+        val speechBarriers = ordered.filter(::isSpeechBarrier)
+        val groups = mutableListOf<MutableList<AudioFrameScores>>()
+        var current: MutableList<AudioFrameScores>? = null
+        var lastCandidateEndMs = -1L
+        var blockedUntilMs = 0L
+
+        for (frame in ordered) {
+            if (isSpeechBarrier(frame)) {
+                current = null
+                lastCandidateEndMs = -1L
+                blockedUntilMs = max(blockedUntilMs, frame.endMs)
+                continue
+            }
+
+            // A YAMNet window can overlap the speech window on both sides.
+            // Do not auto-cut overlapping windows; false negatives are safer than deleting speech.
+            if (frame.startMs < blockedUntilMs) {
+                current = null
+                lastCandidateEndMs = -1L
+                continue
+            }
+
+            val decision = SongFrameClassifier.classify(frame)
+            if (decision.candidate) {
+                if (current == null || frame.startMs - lastCandidateEndMs > JOIN_GAP_MS) {
+                    current = mutableListOf()
+                    groups += current
+                }
+                current.add(frame)
+                lastCandidateEndMs = max(lastCandidateEndMs, frame.endMs)
+            } else if (current != null && frame.startMs - lastCandidateEndMs > JOIN_GAP_MS) {
+                current = null
+            }
+        }
+
+        return groups.mapNotNull { group ->
+            val first = group.first()
+            val last = group.maxBy { it.endMs }
+            val previousSpeech = speechBarriers.lastOrNull { it.startMs <= first.startMs }
+            val nextSpeech = speechBarriers.firstOrNull { it.startMs >= last.startMs }
+            val start = maxOf(
+                0L,
+                first.startMs - EDGE_PADDING_MS,
+                previousSpeech?.endMs ?: 0L
+            )
+            val end = minOf(
+                durationMs,
+                last.endMs + EDGE_PADDING_MS,
+                nextSpeech?.startMs ?: durationMs
+            )
+            if (end - start < MIN_SEGMENT_MS) return@mapNotNull null
+
+            val decisions = group.map(SongFrameClassifier::classify)
+            val strongFrames = decisions.count { it.highConfidence }
+            val requiredStrongFrames = max(2, kotlin.math.ceil(group.size * 0.40).toInt())
+            val highConfidence = strongFrames >= requiredStrongFrames && end - start >= 2_000L
+            val confidence = decisions.map { it.confidence }.average().toInt().coerceIn(1, 99)
+
+            AudioCutSegment(
+                startMs = start,
+                endMs = end,
+                confidence = confidence,
+                reason = if (highConfidence) "Bài hát" else "Âm nhạc cần nghe kiểm tra",
+                enabled = highConfidence
+            )
+        }
+    }
+
+    private fun isSpeechBarrier(frame: AudioFrameScores): Boolean {
+        val strongSongVocal = frame.song >= 0.16f ||
+            frame.singing >= 0.24f ||
+            frame.vocalMusic >= 0.24f ||
+            frame.acapella >= 0.20f
+        return frame.speech >= SPEECH_BARRIER_SCORE && !strongSongVocal
+    }
+}
 
 @Composable
 internal fun AudioCleanerScreen(
@@ -275,6 +424,22 @@ internal fun AudioCleanerScreen(
     var manualStart by remember { mutableStateOf("00:00") }
     var manualEnd by remember { mutableStateOf("00:15") }
     var exportResult by remember { mutableStateOf<AudioExportResult?>(null) }
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var saveChoice by remember { mutableStateOf(AudioSaveChoice.EDITED_ONLY) }
+    var saveBusy by remember { mutableStateOf(false) }
+    var saveMessage by remember { mutableStateOf("") }
+
+    fun clearExportPreview() {
+        exportResult?.previewFile?.delete()
+        exportResult = null
+        showSaveDialog = false
+        saveMessage = ""
+    }
+
+    DisposableEffect(exportResult?.previewFile?.absolutePath) {
+        val previewFile = exportResult?.previewFile
+        onDispose { previewFile?.delete() }
+    }
 
     LaunchedEffect(Unit) {
         val savedResultPath = scanPrefs.getString(AudioScanContract.KEY_RESULT_FILE, null)
@@ -387,7 +552,7 @@ internal fun AudioCleanerScreen(
                 .apply()
             scanResult = null
             segments = emptyList()
-            exportResult = null
+            clearExportPreview()
             errorMessage = ""
             progress = 0f
             progressLabel = "Đã chọn tệp. Hãy bắt đầu quét."
@@ -653,6 +818,7 @@ internal fun AudioCleanerScreen(
                 Text("4. Duyệt các đoạn nghi là bài hát", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 TextButton(
                     onClick = {
+                        clearExportPreview()
                         segments = result.segments.map {
                             it.copy(enabled = it.manual || it.reason == "Bài hát")
                         }
@@ -700,9 +866,11 @@ internal fun AudioCleanerScreen(
                         index = index,
                         segment = segment,
                         onToggle = { checked ->
+                            clearExportPreview()
                             segments = segments.map { if (it.id == segment.id) it.copy(enabled = checked) else it }
                         },
                         onAdjustStart = { delta ->
+                            clearExportPreview()
                             segments = segments.map {
                                 if (it.id == segment.id) {
                                     it.copy(startMs = (it.startMs + delta).coerceIn(0L, it.endMs - 1000L))
@@ -710,6 +878,7 @@ internal fun AudioCleanerScreen(
                             }
                         },
                         onAdjustEnd = { delta ->
+                            clearExportPreview()
                             segments = segments.map {
                                 if (it.id == segment.id) {
                                     it.copy(endMs = (it.endMs + delta).coerceIn(it.startMs + 1000L, result.durationMs))
@@ -746,9 +915,9 @@ internal fun AudioCleanerScreen(
                     Modifier.fillMaxWidth().padding(15.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    Text("5. Xuất bản ghi đã làm sạch", fontWeight = FontWeight.Bold)
+                    Text("5. Nghe thử và lưu bản đã chỉnh sửa", fontWeight = FontWeight.Bold)
                     Text(
-                        "Xuất FLAC không mất dữ liệu do nén. File gốc được giữ nguyên; ứng dụng tạo thêm file mới và báo cáo các mốc đã cắt.",
+                        "Tạo một bản MP3 tạm để nghe toàn bộ trước. File gốc không bị thay đổi; bạn quyết định lưu bản gốc, bản đã sửa hoặc cả hai.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -756,13 +925,14 @@ internal fun AudioCleanerScreen(
                         onClick = {
                             val uri = sourceUri ?: return@Button
                             val snapshot = segments.toList()
+                            clearExportPreview()
                             exportBusy = true
                             errorMessage = ""
                             progress = 0f
-                            progressLabel = "Đang chuẩn bị xuất FLAC…"
+                            progressLabel = "Đang chuẩn bị tạo bản nghe thử…"
                             scope.launch {
                                 try {
-                                    val exported = AudioCleanerEngine.export(
+                                    val preview = AudioCleanerEngine.export(
                                         context = context,
                                         sourceUri = uri,
                                         sourceName = sourceName,
@@ -772,19 +942,19 @@ internal fun AudioCleanerScreen(
                                         progress = value.coerceIn(0f, 1f)
                                         progressLabel = label
                                     }
-                                    exportResult = exported
+                                    exportResult = preview
                                     progress = 1f
-                                    progressLabel = "Đã xuất file FLAC."
-                                    report("Đã lưu ${exported.fileName} vào Download/VOV Giao Thong+/Audio Cleaned.")
+                                    progressLabel = "Đã tạo bản nghe thử. Chưa lưu file."
+                                    report("Đã tạo bản nghe thử toàn bộ. Hãy nghe kiểm tra rồi chọn bản cần lưu.")
                                 } catch (exception: Exception) {
-                                    errorMessage = exception.message ?: "Không thể xuất bản ghi đã làm sạch."
+                                    errorMessage = exception.message ?: "Không thể tạo bản nghe thử."
                                     report(errorMessage)
                                 } finally {
                                     exportBusy = false
                                 }
                             }
                         },
-                        enabled = !exportBusy && !scanBusy && selected.isNotEmpty() && keptMs > 0L,
+                        enabled = !exportBusy && !saveBusy && !scanBusy && selected.isNotEmpty() && keptMs > 0L,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (exportBusy) {
@@ -794,29 +964,96 @@ internal fun AudioCleanerScreen(
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text("Đang xuất…")
+                            Text("Đang xử lý…")
                         } else {
-                            Icon(Icons.Default.SaveAlt, contentDescription = null)
+                            Icon(Icons.Default.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(7.dp))
-                            Text("Xuất FLAC đã làm sạch")
+                            Text("Tạo bản nghe thử toàn bộ")
                         }
                     }
                     if (exportBusy) {
                         LinearProgressIndicator(progress = progress, modifier = Modifier.fillMaxWidth())
                         Text(progressLabel, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    exportResult?.let { saved ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF16845E))
-                            Spacer(Modifier.width(7.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text("Đã xuất thành công", fontWeight = FontWeight.Bold, color = Color(0xFF16845E))
-                                Text(saved.fileName, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    exportResult?.let { preview ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = .55f),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(13.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF16845E))
+                                    Spacer(Modifier.width(7.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Bản nghe thử đã sẵn sàng", fontWeight = FontWeight.Bold)
+                                        Text(
+                                            preview.fileName,
+                                            fontSize = 11.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                                 Text(
-                                    "Đã loại bỏ ${formatAudioTime(saved.removedMs)} · còn ${formatAudioTime(saved.keptMs)}",
+                                    "Đã loại bỏ " + formatAudioTime(preview.removedMs) +
+                                        " · nén gap " + formatAudioTime(preview.timestampGapMs) +
+                                        " · còn " + formatAudioTime(preview.keptMs) +
+                                        " · MP3 CBR " + preview.bitrateKbps + " kbps",
                                     fontSize = 10.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                OutlinedButton(
+                                    onClick = {
+                                        onPreview(preview.sourceUri, "Bản gốc · " + preview.sourceName, 0L)
+                                    },
+                                    enabled = !saveBusy,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Nghe toàn bộ bản gốc")
+                                }
+                                Button(
+                                    onClick = {
+                                        onPreview(
+                                            Uri.fromFile(preview.previewFile),
+                                            "Bản đã chỉnh sửa · " + preview.fileName,
+                                            0L
+                                        )
+                                    },
+                                    enabled = !saveBusy,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Nghe thử toàn bộ bản đã chỉnh sửa")
+                                }
+                                OutlinedButton(
+                                    onClick = { showSaveDialog = true },
+                                    enabled = !saveBusy,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.SaveAlt, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Chọn lưu bản gốc, bản sửa hoặc cả hai")
+                                }
+                                if (saveBusy) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Đang lưu vào Kho tệp…", fontSize = 11.sp)
+                                    }
+                                }
+                                if (saveMessage.isNotBlank()) {
+                                    Text(
+                                        saveMessage,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }
@@ -860,6 +1097,7 @@ internal fun AudioCleanerScreen(
                     if (start == null || end == null || start < 0L || end <= start || end > duration) {
                         errorMessage = "Mốc thời gian không hợp lệ hoặc vượt quá thời lượng tệp."
                     } else {
+                        clearExportPreview()
                         segments = (segments + AudioCutSegment(
                             startMs = start,
                             endMs = end,
@@ -874,6 +1112,98 @@ internal fun AudioCleanerScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showManualDialog = false }) { Text("Hủy") }
+            }
+        )
+    }
+
+    if (showSaveDialog && exportResult != null) {
+        val preview = exportResult ?: return
+        AlertDialog(
+            onDismissRequest = { if (!saveBusy) showSaveDialog = false },
+            title = { Text("Bạn muốn lưu bản nào?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Chọn lưu cả hai file hoặc chỉ một file. File gốc luôn được giữ nguyên.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = saveChoice == AudioSaveChoice.BOTH,
+                            onClick = { saveChoice = AudioSaveChoice.BOTH }
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("Lưu cả hai bản", fontWeight = FontWeight.SemiBold)
+                            Text("Bản gốc + bản đã chỉnh sửa", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = saveChoice == AudioSaveChoice.EDITED_ONLY,
+                            onClick = { saveChoice = AudioSaveChoice.EDITED_ONLY }
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("Chỉ lưu bản đã chỉnh sửa", fontWeight = FontWeight.SemiBold)
+                            Text("MP3 đã loại bỏ các đoạn bạn chọn", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = saveChoice == AudioSaveChoice.ORIGINAL_ONLY,
+                            onClick = { saveChoice = AudioSaveChoice.ORIGINAL_ONLY }
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("Chỉ lưu bản gốc", fontWeight = FontWeight.SemiBold)
+                            Text("Sao chép nguyên file, không chỉnh sửa", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !saveBusy,
+                    onClick = {
+                        saveBusy = true
+                        scope.launch {
+                            try {
+                                val summary = withContext(Dispatchers.IO) {
+                                    AudioCleanerEngine.saveExport(context, preview, saveChoice)
+                                }
+                                val message = buildString {
+                                    if (summary.savedFiles.isNotEmpty()) {
+                                        append("Đã lưu vào Kho tệp: ")
+                                        append(summary.savedFiles.joinToString(", "))
+                                        append(".")
+                                    }
+                                    if (summary.failures.isNotEmpty()) {
+                                        if (isNotEmpty()) append(" ")
+                                        append("Có lỗi: ")
+                                        append(summary.failures.joinToString("; "))
+                                    }
+                                    if (isEmpty()) append("Không lưu được file nào.")
+                                }
+                                saveMessage = message
+                                report(message)
+                            } catch (exception: Exception) {
+                                val message = "Lưu file thất bại: " +
+                                    (exception.message ?: "Lỗi không xác định.")
+                                saveMessage = message
+                                report(message)
+                            } finally {
+                                saveBusy = false
+                                showSaveDialog = false
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (saveBusy) "Đang lưu…" else "Lưu vào Kho tệp")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !saveBusy,
+                    onClick = { showSaveDialog = false }
+                ) { Text("Để sau") }
             }
         )
     }
@@ -1094,25 +1424,30 @@ internal object AudioCleanerEngine {
             cursor = max(cursor, end)
         }
         if (cursor < durationMs) keepIntervals += cursor to durationMs
-        val keptMs = keepIntervals.sumOf { it.second - it.first }
-        require(keptMs >= 1000L) { "Không còn đủ nội dung để xuất sau khi cắt." }
+        val timelineKeptMs = keepIntervals.sumOf { it.second - it.first }
+        require(timelineKeptMs >= 1_000L) { "Không còn đủ nội dung để xuất sau khi cắt." }
 
         val info = AudioPcmDecoder.inspect(context, sourceUri)
         require(info.channels in 1..2) {
-            "Bản ghi nhiều hơn 2 kênh chưa được hỗ trợ xuất FLAC. Hãy dùng bản mono hoặc stereo."
+            "Bản ghi nhiều hơn 2 kênh chưa được hỗ trợ xuất MP3. Hãy dùng bản mono hoặc stereo."
         }
-        val targetRate = if (info.sampleRate > 48_000) 44_100 else info.sampleRate
+        val targetRate = Mp3OutputConfig.sampleRateFor(info.sampleRate)
         val targetChannels = info.channels
+        val targetBitrate = Mp3OutputConfig.bitrateFor(targetRate)
         val fileId = UUID.randomUUID().toString()
-        val tempFile = File(context.cacheDir, "vov-cleaned-$fileId.flac")
-        val timestamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        val tempFile = File(context.cacheDir, "vov-cleaned-$fileId.mp3")
+        val timestamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val baseName = safeBaseName(sourceName)
-        val outputName = "${baseName}-cleaned-$timestamp.flac"
-        val reportName = "${baseName}-cleaning-report-$timestamp.txt"
+        val outputName = "$baseName-cleaned-$timestamp.mp3"
 
-        var encoder: FlacEncoderWriter? = null
+        var encoder: Mp3EncoderWriter? = null
         try {
-            val activeEncoder = FlacEncoderWriter(tempFile, targetRate, targetChannels)
+            val activeEncoder = Mp3EncoderWriter(
+                outputFile = tempFile,
+                sampleRate = targetRate,
+                channels = targetChannels,
+                bitrateKbps = targetBitrate
+            )
             encoder = activeEncoder
             val sink = PcmByteSink(activeEncoder, targetChannels)
             val resampler = InterleavedResampler(info.sampleRate, targetRate, targetChannels) { frame ->
@@ -1120,8 +1455,10 @@ internal object AudioCleanerEngine {
             }
             var activeInterval = -1
             var lastDecodedEndUs: Long? = null
+            var compactedGapUs = 0L
             val fadeMs = 12L
             val channelFrame = FloatArray(targetChannels)
+
             AudioPcmDecoder.decode(context, sourceUri, { samples, sampleRate, channels, chunkPtsUs ->
                 require(sampleRate == info.sampleRate && channels == info.channels) {
                     "Định dạng âm thanh thay đổi trong quá trình giải mã."
@@ -1129,18 +1466,16 @@ internal object AudioCleanerEngine {
                 val frames = samples.size / channels
                 val previousEndUs = lastDecodedEndUs
                 if (previousEndUs != null && chunkPtsUs - previousEndUs > 250_000L) {
-                    val gapStartUs = previousEndUs
-                    val gapEndUs = chunkPtsUs
-                    for (interval in keepIntervals) {
-                        val silenceStartUs = max(gapStartUs, interval.first * 1000L)
-                        val silenceEndUs = min(gapEndUs, interval.second * 1000L)
-                        if (silenceEndUs > silenceStartUs) {
-                            val silenceFrames = ((silenceEndUs - silenceStartUs) * targetRate / 1_000_000L)
-                            sink.appendSilenceFrames(silenceFrames)
-                        }
-                    }
+                    // A PTS gap is missing time, not silence to be re-created in the output.
+                    // Count only the part that falls inside kept intervals, then restart interpolation.
+                    compactedGapUs += AudioTimelineCompactor.overlapDurationUs(
+                        previousEndUs,
+                        chunkPtsUs,
+                        keepIntervals
+                    )
                     resampler.reset()
                 }
+
                 for (frameIndex in 0 until frames) {
                     val timeUs = chunkPtsUs + frameIndex.toLong() * 1_000_000L / sampleRate
                     val timeMs = timeUs / 1000L
@@ -1169,32 +1504,43 @@ internal object AudioCleanerEngine {
                 lastDecodedEndUs = chunkPtsUs + frames.toLong() * 1_000_000L / sampleRate
                 sink.flushIfNeeded()
             }) { value ->
-                postProgress(onProgress, value.coerceIn(0f, 1f), "Đang ghép và mã hóa FLAC…")
+                postProgress(onProgress, value.coerceIn(0f, 1f), "Đang ghép và mã hóa MP3…")
             }
+
             sink.flush()
             activeEncoder.finish()
             activeEncoder.close()
             encoder = null
 
-            require(tempFile.exists() && tempFile.length() > 42L) {
-                "Bộ mã hóa không tạo được tệp FLAC hợp lệ."
+            require(tempFile.exists() && tempFile.length() > 128L) {
+                "Bộ mã hóa không tạo được tệp MP3 hợp lệ."
             }
             FileInputStream(tempFile).use { input ->
-                val signature = ByteArray(4)
-                require(input.read(signature) == 4 && String(signature, Charsets.US_ASCII) == "fLaC") {
-                    "Tệp đầu ra không có chữ ký FLAC hợp lệ."
+                val signature = ByteArray(3)
+                val read = input.read(signature)
+                val hasId3Header = read == 3 && String(signature, Charsets.US_ASCII) == "ID3"
+                val hasMpegFrameSync = read >= 2 &&
+                    (signature[0].toInt() and 0xff) == 0xff &&
+                    (signature[1].toInt() and 0xe0) == 0xe0
+                require(hasId3Header || hasMpegFrameSync) {
+                    "Tệp đầu ra không có header MP3 hợp lệ."
                 }
             }
 
             val removedMs = mergedRemoved.sumOf { it.second - it.first }
+            val actualKeptMs = sink.durationMs(targetRate)
+            val compactedGapMs = compactedGapUs / 1_000L
             val reportText = buildString {
                 appendLine("VOV GIAO THÔNG+ — BÁO CÁO AUDIO CLEANER")
                 appendLine("Tệp gốc: $sourceName")
                 appendLine("Tệp xuất: $outputName")
-                appendLine("Thời lượng gốc: ${formatAudioTime(durationMs)}")
-                appendLine("Thời lượng đã loại bỏ: ${formatAudioTime(removedMs)}")
-                appendLine("Thời lượng còn lại: ${formatAudioTime(keptMs)}")
-                appendLine("Định dạng: FLAC")
+                appendLine("Thời lượng nguồn theo timeline: ${formatAudioTime(durationMs)}")
+                appendLine("Thời lượng các khoảng đã cắt: ${formatAudioTime(removedMs)}")
+                appendLine("Timestamp gap đã nén trong vùng giữ: ${formatAudioTime(compactedGapMs)}")
+                appendLine("Thời lượng PCM còn lại: ${formatAudioTime(actualKeptMs)}")
+                appendLine("Định dạng: MP3 CBR $targetBitrate kbps")
+                appendLine("Tần số lấy mẫu: $targetRate Hz")
+                appendLine("Số kênh: $targetChannels")
                 appendLine("Mô hình nhận diện: YAMNet (xử lý trên thiết bị)")
                 appendLine()
                 appendLine("CÁC ĐOẠN ĐÃ LOẠI BỎ")
@@ -1204,16 +1550,81 @@ internal object AudioCleanerEngine {
                 appendLine()
                 appendLine("File gốc không bị thay đổi. Hãy nghe kiểm tra bản xuất trước khi sử dụng.")
             }
-            val audioUri = publishFile(context, tempFile, outputName, "audio/flac")
-            val reportUri = publishText(context, reportName, reportText)
-            tempFile.delete()
-            postProgress(onProgress, 1f, "Đã lưu bản FLAC và báo cáo.")
-            AudioExportResult(audioUri, reportUri, outputName, removedMs, keptMs)
+            val sourceMimeType = context.contentResolver.getType(sourceUri)
+                ?: info.mimeType.ifBlank { "application/octet-stream" }
+            postProgress(onProgress, 1f, "Đã tạo bản nghe thử MP3 CBR $targetBitrate kbps.")
+            AudioExportResult(
+                previewFile = tempFile,
+                sourceUri = sourceUri,
+                sourceName = sourceName,
+                sourceMimeType = sourceMimeType,
+                fileName = outputName,
+                reportText = reportText,
+                removedMs = removedMs,
+                keptMs = actualKeptMs,
+                timestampGapMs = compactedGapMs,
+                bitrateKbps = targetBitrate
+            )
         } catch (exception: Exception) {
             encoder?.close()
             tempFile.delete()
             throw exception
         }
+    }
+
+
+    suspend fun saveExport(
+        context: Context,
+        result: AudioExportResult,
+        choice: AudioSaveChoice
+    ): AudioSaveSummary = withContext(Dispatchers.IO) {
+        val saved = mutableListOf<String>()
+        val failures = mutableListOf<String>()
+
+        if (choice == AudioSaveChoice.BOTH || choice == AudioSaveChoice.ORIGINAL_ONLY) {
+            val originalName = originalOutputName(result.sourceName)
+            runCatching {
+                val mime = context.contentResolver.getType(result.sourceUri)
+                    ?: result.sourceMimeType.ifBlank { "application/octet-stream" }
+                publishUri(
+                    context = context,
+                    sourceUri = result.sourceUri,
+                    name = originalName,
+                    mime = mime,
+                    folder = "Audio Originals"
+                )
+            }.onSuccess {
+                saved += originalName
+            }.onFailure {
+                failures += "Bản gốc: " + (it.message ?: "không thể sao chép.")
+            }
+        }
+
+        if (choice == AudioSaveChoice.BOTH || choice == AudioSaveChoice.EDITED_ONLY) {
+            runCatching {
+                publishFile(context, result.previewFile, result.fileName, "audio/mpeg", "Audio Cleaned")
+            }.onSuccess {
+                saved += result.fileName
+                val reportName = result.fileName.substringBeforeLast('.') + "-report.txt"
+                runCatching {
+                    publishText(context, reportName, result.reportText, "Audio Cleaned")
+                }.onFailure {
+                    failures += "Báo cáo: " + (it.message ?: "không thể lưu báo cáo.")
+                }
+            }.onFailure {
+                failures += "Bản đã chỉnh sửa: " + (it.message ?: "không thể lưu MP3.")
+            }
+        }
+
+        AudioSaveSummary(saved, failures)
+    }
+
+    private fun originalOutputName(sourceName: String): String {
+        val extension = sourceName.substringAfterLast('.', "")
+            .takeIf { it.isNotBlank() && it.length <= 8 && it.all { ch -> ch.isLetterOrDigit() } }
+            ?.let { ".$it" }.orEmpty()
+        val timestamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        return safeBaseName(sourceName) + "-original-" + timestamp + extension
     }
 
     private fun ensureModel(context: Context, onProgress: (Float) -> Unit): File {
@@ -1265,51 +1676,10 @@ internal object AudioCleanerEngine {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun isSongCandidate(frame: AudioFrameScores): Boolean =
-        SongFrameClassifier.classify(frame).candidate
-
     private fun makeSongSegments(
         frames: List<AudioFrameScores>,
         durationMs: Long
-    ): List<AudioCutSegment> {
-        val groups = mutableListOf<MutableList<AudioFrameScores>>()
-        var current: MutableList<AudioFrameScores>? = null
-        var lastCandidateEndMs = -1L
-        // Frames are emitted in source-timestamp order by the streaming decoder.
-        for (frame in frames) {
-            if (isSongCandidate(frame)) {
-                if (current == null || frame.startMs - lastCandidateEndMs > 1_600L) {
-                    current = mutableListOf()
-                    groups += current
-                }
-                current.add(frame)
-                lastCandidateEndMs = max(lastCandidateEndMs, frame.endMs)
-            } else if (current != null && frame.startMs - lastCandidateEndMs > 1_600L) {
-                current = null
-            }
-        }
-
-        return groups.mapNotNull { group ->
-            val start = (group.first().startMs - 320L).coerceAtLeast(0L)
-            val end = (group.maxOf { it.endMs } + 320L).coerceAtMost(durationMs)
-            // Keep short uncertain candidates visible for listening review instead of silently dropping them.
-            if (end - start < 900L) return@mapNotNull null
-
-            val decisions = group.map(SongFrameClassifier::classify)
-            val strongFrames = decisions.count { it.highConfidence }
-            val requiredStrongFrames = max(2, kotlin.math.ceil(group.size * 0.40).toInt())
-            val highConfidence = strongFrames >= requiredStrongFrames && end - start >= 2_000L
-            val confidence = decisions.map { it.confidence }.average().toInt().coerceIn(1, 99)
-
-            AudioCutSegment(
-                startMs = start,
-                endMs = end,
-                confidence = confidence,
-                reason = if (highConfidence) "Bài hát" else "Âm nhạc cần nghe kiểm tra",
-                enabled = highConfidence
-            )
-        }
-    }
+    ): List<AudioCutSegment> = SongSegmentDetector.detect(frames, durationMs)
 
     private fun mergeIntervals(intervals: List<Pair<Long, Long>>): List<Pair<Long, Long>> {
         if (intervals.isEmpty()) return emptyList()
@@ -1329,14 +1699,20 @@ internal object AudioCleanerEngine {
         return result
     }
 
-    private fun publishFile(context: Context, source: File, name: String, mime: String): Uri {
+    private fun publishFile(
+        context: Context,
+        source: File,
+        name: String,
+        mime: String,
+        folder: String = "Audio Cleaned"
+    ): Uri {
         if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(
                     MediaStore.MediaColumns.RELATIVE_PATH,
-                    Environment.DIRECTORY_DOWNLOADS + "/VOV Giao Thong+/Audio Cleaned"
+                    Environment.DIRECTORY_DOWNLOADS + "/VOV Giao Thong+/" + folder
                 )
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
@@ -1358,11 +1734,9 @@ internal object AudioCleanerEngine {
                 throw exception
             }
         }
-        val directory = File(
-            context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-            "VOV Giao Thong+/Audio Cleaned"
-        )
-        if (!directory.exists() && !directory.mkdirs()) error("Không thể tạo thư mục lưu bản đã làm sạch.")
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        val directory = File(base, "VOV Giao Thong+/" + folder)
+        if (!directory.exists() && !directory.mkdirs()) error("Không thể tạo thư mục lưu file.")
         val destination = File(directory, name)
         FileInputStream(source).use { input ->
             FileOutputStream(destination).use { output -> input.copyTo(output) }
@@ -1370,11 +1744,73 @@ internal object AudioCleanerEngine {
         return Uri.fromFile(destination)
     }
 
-    private fun publishText(context: Context, name: String, content: String): Uri? {
+    private fun publishUri(
+        context: Context,
+        sourceUri: Uri,
+        name: String,
+        mime: String,
+        folder: String
+    ): Uri {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/VOV Giao Thong+/" + folder
+                )
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val destination = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Không thể tạo bản sao của file gốc.")
+            try {
+                val input = context.contentResolver.openInputStream(sourceUri)
+                    ?: error("Không còn quyền đọc file gốc. Hãy chọn lại file nguồn.")
+                input.use { source ->
+                    context.contentResolver.openOutputStream(destination, "w")?.use { output ->
+                        source.copyTo(output)
+                    } ?: error("Không thể ghi bản sao của file gốc.")
+                }
+                context.contentResolver.update(
+                    destination,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+                return destination
+            } catch (exception: Exception) {
+                context.contentResolver.delete(destination, null, null)
+                throw exception
+            }
+        }
+
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        val directory = File(base, "VOV Giao Thong+/" + folder)
+        if (!directory.exists() && !directory.mkdirs()) error("Không thể tạo thư mục lưu bản gốc.")
+        val destination = File(directory, name)
+        try {
+            val input = context.contentResolver.openInputStream(sourceUri)
+                ?: error("Không còn quyền đọc file gốc. Hãy chọn lại file nguồn.")
+            input.use { source ->
+                FileOutputStream(destination).use { output -> source.copyTo(output) }
+            }
+            return Uri.fromFile(destination)
+        } catch (exception: Exception) {
+            destination.delete()
+            throw exception
+        }
+    }
+
+    private fun publishText(
+        context: Context,
+        name: String,
+        content: String,
+        folder: String = "Audio Cleaned"
+    ): Uri? {
         val temp = File(context.cacheDir, "clean-report-${UUID.randomUUID()}.txt")
         temp.writeText(content, Charsets.UTF_8)
         return try {
-            publishFile(context, temp, name, "text/plain")
+            publishFile(context, temp, name, "text/plain", folder)
         } finally {
             temp.delete()
         }
@@ -1584,12 +2020,19 @@ private class InterleavedResampler(
     }
 }
 
+private interface PcmEncoderWriter : java.io.Closeable {
+    fun write(pcm: ByteArray)
+    fun finish()
+}
+
 private class PcmByteSink(
-    private val encoder: FlacEncoderWriter,
+    private val encoder: PcmEncoderWriter,
     private val channels: Int
 ) {
     private val buffer = ByteArray(64 * 1024)
     private var size = 0
+    var frameCount: Long = 0L
+        private set
 
     fun append(frame: FloatArray) {
         for (channel in 0 until channels) {
@@ -1598,24 +2041,12 @@ private class PcmByteSink(
             buffer[size++] = (sample and 0xff).toByte()
             buffer[size++] = ((sample shr 8) and 0xff).toByte()
         }
+        frameCount++
         if (size >= buffer.size - channels * 2) flush()
     }
 
-    fun appendSilenceFrames(frameCount: Long) {
-        if (frameCount <= 0L) return
-        flush()
-        val bytesPerFrame = channels * 2
-        val chunkBytes = buffer.size - buffer.size % bytesPerFrame
-        val zeroChunk = ByteArray(chunkBytes)
-        val maxFrames = (chunkBytes / bytesPerFrame).toLong()
-        var remaining = frameCount
-        while (remaining > 0L) {
-            val frames = min(remaining, maxFrames)
-            val bytes = (frames * bytesPerFrame).toInt()
-            encoder.write(if (bytes == zeroChunk.size) zeroChunk else zeroChunk.copyOf(bytes))
-            remaining -= frames
-        }
-    }
+    fun durationMs(sampleRate: Int): Long =
+        if (sampleRate > 0) frameCount * 1_000L / sampleRate else 0L
 
     fun flushIfNeeded() {
         if (size >= buffer.size - channels * 2) flush()
@@ -1628,129 +2059,68 @@ private class PcmByteSink(
     }
 }
 
-private class FlacEncoderWriter(
+private class Mp3EncoderWriter(
     outputFile: File,
-    private val sampleRate: Int,
-    private val channels: Int
-) {
-    private val codec: MediaCodec
+    sampleRate: Int,
+    private val channels: Int,
+    bitrateKbps: Int
+) : PcmEncoderWriter {
+    private val lame = Lame(
+        sampleRate,
+        channels,
+        sampleRate,
+        bitrateKbps,
+        if (channels == 1) Lame.LameModel.MONO else Lame.LameModel.JOINT_STEREO,
+        Lame.LameQuality.GOOD
+    )
     private val stream = FileOutputStream(outputFile)
-    private val info = MediaCodec.BufferInfo()
-    private var headerWritten = false
-    private var totalFrames = 0L
-    private var released = false
+    private var finished = false
+    private var closed = false
 
-    init {
-        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_FLAC, sampleRate, channels)
-        format.setInteger(MediaFormat.KEY_FLAC_COMPRESSION_LEVEL, 5)
-        format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-        codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_FLAC)
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
-    }
+    override fun write(pcm: ByteArray) {
+        check(!closed && !finished) { "MP3 encoder đã đóng hoặc hoàn tất." }
+        require(pcm.size % (channels * 2) == 0) { "PCM buffer không căn theo frame." }
 
-    fun write(pcm: ByteArray) {
-        var offset = 0
-        val bytesPerFrame = channels * 2
-        while (offset < pcm.size) {
-            val inputIndex = codec.dequeueInputBuffer(10_000)
-            if (inputIndex >= 0) {
-                val input = codec.getInputBuffer(inputIndex)
-                    ?: error("Không lấy được vùng đệm đầu vào của bộ mã hóa FLAC.")
-                input.clear()
-                val available = min(input.remaining(), pcm.size - offset)
-                val aligned = available - available % bytesPerFrame
-                if (aligned <= 0) {
-                    codec.queueInputBuffer(inputIndex, 0, 0, totalFrames * 1_000_000L / sampleRate, 0)
-                } else {
-                    input.put(pcm, offset, aligned)
-                    val pts = totalFrames * 1_000_000L / sampleRate
-                    codec.queueInputBuffer(inputIndex, 0, aligned, pts, 0)
-                    totalFrames += aligned / bytesPerFrame
-                    offset += aligned
-                }
-            }
-            drainOutput(false)
+        val sampleCount = pcm.size / 2
+        if (sampleCount == 0) return
+        val samples = ShortArray(sampleCount) { index ->
+            val low = pcm[index * 2].toInt() and 0xff
+            val high = pcm[index * 2 + 1].toInt()
+            ((high shl 8) or low).toShort()
         }
-    }
-
-    fun finish() {
-        var queuedEos = false
-        while (!queuedEos) {
-            val inputIndex = codec.dequeueInputBuffer(10_000)
-            if (inputIndex >= 0) {
-                codec.queueInputBuffer(
-                    inputIndex,
-                    0,
-                    0,
-                    totalFrames * 1_000_000L / sampleRate,
-                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                )
-                queuedEos = true
-            }
-            drainOutput(false)
+        val samplesPerChannel = sampleCount / channels
+        val output = ByteArray(Mp3OutputConfig.outputBufferSize(samplesPerChannel))
+        val encodedBytes = if (channels == 1) {
+            lame.encode(samples, samples, samplesPerChannel, output)
+        } else {
+            lame.encodeInterleaved(samples, samplesPerChannel, output)
         }
-        var complete = false
-        while (!complete) complete = drainOutput(true)
-        stream.flush()
-        check(headerWritten) { "Thiết bị không trả về header FLAC hợp lệ." }
+        check(encodedBytes >= 0) { "LAME không mã hóa được PCM (mã lỗi $encodedBytes)." }
+        if (encodedBytes > 0) stream.write(output, 0, encodedBytes)
     }
 
-    private fun drainOutput(wait: Boolean): Boolean {
+    override fun finish() {
+        check(!closed) { "MP3 encoder đã đóng." }
+        if (finished) return
+        val output = ByteArray(lame.getMp3bufferSize())
         while (true) {
-            val outputIndex = codec.dequeueOutputBuffer(info, if (wait) 10_000L else 0L)
-            when {
-                outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
-                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> writeHeader(codec.outputFormat)
-                outputIndex >= 0 -> {
-                    val output = codec.getOutputBuffer(outputIndex)
-                    if (output != null && info.size > 0) {
-                        val data = output.duplicate()
-                        data.position(info.offset)
-                        data.limit(info.offset + info.size)
-                        val bytes = ByteArray(info.size)
-                        data.get(bytes)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                            writeHeaderBytes(bytes)
-                        } else {
-                            if (!headerWritten) {
-                                val format = codec.outputFormat
-                                writeHeader(format)
-                            }
-                            stream.write(bytes)
-                        }
-                    }
-                    val end = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    codec.releaseOutputBuffer(outputIndex, false)
-                    if (end) return true
-                }
-            }
+            val count = lame.flush(output)
+            check(count >= 0) { "LAME không thể flush MP3 (mã lỗi $count)." }
+            if (count == 0) break
+            stream.write(output, 0, count)
         }
+        stream.flush()
+        finished = true
     }
 
-    private fun writeHeader(format: MediaFormat) {
-        if (headerWritten) return
-        val csd = try { format.getByteBuffer("csd-0") } catch (_: Exception) { null } ?: return
-        val data = csd.duplicate()
-        val bytes = ByteArray(data.remaining())
-        data.get(bytes)
-        writeHeaderBytes(bytes)
-    }
-
-    private fun writeHeaderBytes(bytes: ByteArray) {
-        if (headerWritten || bytes.size < 4) return
-        if (String(bytes, 0, 4, Charsets.US_ASCII) == "fLaC") {
-            stream.write(bytes)
-            headerWritten = true
+    override fun close() {
+        if (closed) return
+        closed = true
+        try {
+            lame.close()
+        } finally {
+            stream.close()
         }
-    }
-
-    fun close() {
-        if (released) return
-        released = true
-        try { codec.stop() } catch (_: Exception) { }
-        try { codec.release() } catch (_: Exception) { }
-        try { stream.close() } catch (_: Exception) { }
     }
 }
 

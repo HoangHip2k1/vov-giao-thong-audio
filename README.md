@@ -62,6 +62,14 @@ Các tab đã mở được giữ trong composition để trạng thái giao di�
 5. **Nguồn nội dung:** chỉ tải nội dung mà người dùng có quyền nghe/lưu và máy chủ cho phép. Ứng dụng không bypass DRM, paywall hoặc cơ chế xác thực.
 6. **Dữ liệu lịch:** lịch phát tĩnh có thể không phản ánh thay đổi mới nhất từ đài; cần kiểm tra với nguồn lịch chính thức khi cần độ chính xác thời gian thực.
 
+## Audio Cleaner
+
+- Phân tích âm thanh offline trên thiết bị bằng YAMNet + TensorFlow Lite.
+- Tách các cửa sổ có lời nói khỏi nhóm ứng viên nhạc; cửa sổ lời nói chặn việc ghép hai đoạn nhạc thành một khoảng cắt xuyên qua lời MC.
+- Xuất MP3 CBR 192 kbps; nguồn từ 44.1 kHz trở lên được chuẩn hóa về 44.1 kHz, giữ mono/stereo theo nguồn.
+- Khoảng nhảy timestamp của nguồn được compact khi xuất, không tự chèn lại silence; báo cáo tách riêng thời lượng các đoạn cắt và timestamp gap đã compact.
+- Dùng net.qiujuer.lame:lame:1.0.0 (Apache-2.0) để mã hóa MP3. File nguồn không bị thay đổi.
+
 ## Công nghệ và cấu trúc
 
 - Kotlin 2.2.21, Android Gradle Plugin 8.11.1, Gradle 8.13, JDK 17.
