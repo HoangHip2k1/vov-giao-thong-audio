@@ -156,4 +156,20 @@ class SongFrameClassifierTest {
         assertEquals(22_050, Mp3OutputConfig.sampleRateFor(22_050))
     }
 
+    @Test
+    fun mp3BufferUsesDocumentedWorstCaseSize() {
+        assertEquals(27_680, Mp3OutputConfig.outputBufferSize(16_384))
+        assertEquals(7_202, Mp3OutputConfig.outputBufferSize(1))
+    }
+
+    @Test
+    fun mp3BitrateFitsMpegVersionForLowSampleRates() {
+        assertEquals(192, Mp3OutputConfig.bitrateFor(44_100))
+        assertEquals(192, Mp3OutputConfig.bitrateFor(32_000))
+        assertEquals(160, Mp3OutputConfig.bitrateFor(24_000))
+        assertEquals(160, Mp3OutputConfig.bitrateFor(16_000))
+        assertEquals(64, Mp3OutputConfig.bitrateFor(12_000))
+        assertEquals(64, Mp3OutputConfig.bitrateFor(8_000))
+    }
+
 }

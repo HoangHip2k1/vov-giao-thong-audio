@@ -16,6 +16,7 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,10 +58,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -239,12 +242,27 @@ internal data class AudioScanResult(
 )
 
 internal data class AudioExportResult(
-    val audioUri: Uri,
-    val reportUri: Uri?,
+    val previewFile: File,
+    val sourceUri: Uri,
+    val sourceName: String,
+    val sourceMimeType: String,
     val fileName: String,
+    val reportText: String,
     val removedMs: Long,
     val keptMs: Long,
-    val timestampGapMs: Long = 0L
+    val timestampGapMs: Long = 0L,
+    val bitrateKbps: Int = Mp3OutputConfig.BITRATE_KBPS
+)
+
+internal enum class AudioSaveChoice {
+    BOTH,
+    EDITED_ONLY,
+    ORIGINAL_ONLY
+}
+
+internal data class AudioSaveSummary(
+    val savedFiles: List<String>,
+    val failures: List<String>
 )
 
 internal object Mp3OutputConfig {
@@ -259,6 +277,21 @@ internal object Mp3OutputConfig {
             lowerSampleRates.firstOrNull { it <= inputSampleRate }
                 ?: error("Không tìm được tần số MP3 phù hợp cho nguồn âm thanh.")
         }
+    }
+
+    fun bitrateFor(sampleRate: Int): Int = when {
+        sampleRate >= 32_000 -> 192
+        sampleRate >= 16_000 -> 160
+        else -> 64
+    }
+
+    // LAME's documented worst-case output buffer: 1.25 * samplesPerChannel + 7200.
+    // The Android wrapper's getMp3bufferSize(samples) calculation under-allocates for MPEG-1.
+    fun outputBufferSize(samplesPerChannel: Int): Int {
+        require(samplesPerChannel > 0) { "Số mẫu PCM phải lớn hơn 0." }
+        val size = (samplesPerChannel.toLong() * 5L + 3L) / 4L + 7_200L
+        require(size <= Int.MAX_VALUE) { "PCM buffer quá lớn để mã hóa MP3." }
+        return size.toInt()
     }
 }
 
@@ -392,6 +425,22 @@ internal fun AudioCleanerScreen(
     var manualStart by remember { mutableStateOf("00:00") }
     var manualEnd by remember { mutableStateOf("00:15") }
     var exportResult by remember { mutableStateOf<AudioExportResult?>(null) }
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var saveChoice by remember { mutableStateOf(AudioSaveChoice.EDITED_ONLY) }
+    var saveBusy by remember { mutableStateOf(false) }
+    var saveMessage by remember { mutableStateOf("") }
+
+    fun clearExportPreview() {
+        exportResult?.previewFile?.delete()
+        exportResult = null
+        showSaveDialog = false
+        saveMessage = ""
+    }
+
+    DisposableEffect(exportResult?.previewFile?.absolutePath) {
+        val previewFile = exportResult?.previewFile
+        onDispose { previewFile?.delete() }
+    }
 
     LaunchedEffect(Unit) {
         val savedResultPath = scanPrefs.getString(AudioScanContract.KEY_RESULT_FILE, null)
@@ -504,7 +553,7 @@ internal fun AudioCleanerScreen(
                 .apply()
             scanResult = null
             segments = emptyList()
-            exportResult = null
+            clearExportPreview()
             errorMessage = ""
             progress = 0f
             progressLabel = "Đã chọn tệp. Hãy bắt đầu quét."
@@ -770,6 +819,7 @@ internal fun AudioCleanerScreen(
                 Text("4. Duyệt các đoạn nghi là bài hát", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 TextButton(
                     onClick = {
+                        clearExportPreview()
                         segments = result.segments.map {
                             it.copy(enabled = it.manual || it.reason == "Bài hát")
                         }
@@ -817,9 +867,11 @@ internal fun AudioCleanerScreen(
                         index = index,
                         segment = segment,
                         onToggle = { checked ->
+                            clearExportPreview()
                             segments = segments.map { if (it.id == segment.id) it.copy(enabled = checked) else it }
                         },
                         onAdjustStart = { delta ->
+                            clearExportPreview()
                             segments = segments.map {
                                 if (it.id == segment.id) {
                                     it.copy(startMs = (it.startMs + delta).coerceIn(0L, it.endMs - 1000L))
@@ -827,6 +879,7 @@ internal fun AudioCleanerScreen(
                             }
                         },
                         onAdjustEnd = { delta ->
+                            clearExportPreview()
                             segments = segments.map {
                                 if (it.id == segment.id) {
                                     it.copy(endMs = (it.endMs + delta).coerceIn(it.startMs + 1000L, result.durationMs))
@@ -863,9 +916,9 @@ internal fun AudioCleanerScreen(
                     Modifier.fillMaxWidth().padding(15.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    Text("5. Xuất bản ghi đã làm sạch", fontWeight = FontWeight.Bold)
+                    Text("5. Nghe thử và lưu bản đã chỉnh sửa", fontWeight = FontWeight.Bold)
                     Text(
-                        "Xuất MP3 CBR 192 kbps. File gốc được giữ nguyên; ứng dụng tạo file mới và báo cáo các mốc đã cắt.",
+                        "Tạo một bản MP3 tạm để nghe toàn bộ trước. File gốc không bị thay đổi; bạn quyết định lưu bản gốc, bản đã sửa hoặc cả hai.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -873,13 +926,14 @@ internal fun AudioCleanerScreen(
                         onClick = {
                             val uri = sourceUri ?: return@Button
                             val snapshot = segments.toList()
+                            clearExportPreview()
                             exportBusy = true
                             errorMessage = ""
                             progress = 0f
-                            progressLabel = "Đang chuẩn bị xuất MP3 192 kbps…"
+                            progressLabel = "Đang chuẩn bị tạo bản nghe thử…"
                             scope.launch {
                                 try {
-                                    val exported = AudioCleanerEngine.export(
+                                    val preview = AudioCleanerEngine.export(
                                         context = context,
                                         sourceUri = uri,
                                         sourceName = sourceName,
@@ -889,19 +943,19 @@ internal fun AudioCleanerScreen(
                                         progress = value.coerceIn(0f, 1f)
                                         progressLabel = label
                                     }
-                                    exportResult = exported
+                                    exportResult = preview
                                     progress = 1f
-                                    progressLabel = "Đã xuất file MP3."
-                                    report("Đã lưu ${exported.fileName} vào Download/VOV Giao Thong+/Audio Cleaned.")
+                                    progressLabel = "Đã tạo bản nghe thử. Chưa lưu file."
+                                    report("Đã tạo bản nghe thử toàn bộ. Hãy nghe kiểm tra rồi chọn bản cần lưu.")
                                 } catch (exception: Exception) {
-                                    errorMessage = exception.message ?: "Không thể xuất bản ghi đã làm sạch."
+                                    errorMessage = exception.message ?: "Không thể tạo bản nghe thử."
                                     report(errorMessage)
                                 } finally {
                                     exportBusy = false
                                 }
                             }
                         },
-                        enabled = !exportBusy && !scanBusy && selected.isNotEmpty() && keptMs > 0L,
+                        enabled = !exportBusy && !saveBusy && !scanBusy && selected.isNotEmpty() && keptMs > 0L,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (exportBusy) {
@@ -911,29 +965,96 @@ internal fun AudioCleanerScreen(
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text("Đang xuất…")
+                            Text("Đang xử lý…")
                         } else {
-                            Icon(Icons.Default.SaveAlt, contentDescription = null)
+                            Icon(Icons.Default.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(7.dp))
-                            Text("Xuất MP3 đã làm sạch")
+                            Text("Tạo bản nghe thử toàn bộ")
                         }
                     }
                     if (exportBusy) {
                         LinearProgressIndicator(progress = progress, modifier = Modifier.fillMaxWidth())
                         Text(progressLabel, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    exportResult?.let { saved ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF16845E))
-                            Spacer(Modifier.width(7.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text("Đã xuất thành công", fontWeight = FontWeight.Bold, color = Color(0xFF16845E))
-                                Text(saved.fileName, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    exportResult?.let { preview ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = .55f),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(13.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF16845E))
+                                    Spacer(Modifier.width(7.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Bản nghe thử đã sẵn sàng", fontWeight = FontWeight.Bold)
+                                        Text(
+                                            preview.fileName,
+                                            fontSize = 11.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                                 Text(
-                                    "Đã loại bỏ ${formatAudioTime(saved.removedMs)} · nén gap ${formatAudioTime(saved.timestampGapMs)} · còn ${formatAudioTime(saved.keptMs)}",
+                                    "Đã loại bỏ " + formatAudioTime(preview.removedMs) +
+                                        " · nén gap " + formatAudioTime(preview.timestampGapMs) +
+                                        " · còn " + formatAudioTime(preview.keptMs) +
+                                        " · MP3 CBR " + preview.bitrateKbps + " kbps",
                                     fontSize = 10.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                OutlinedButton(
+                                    onClick = {
+                                        onPreview(preview.sourceUri, "Bản gốc · " + preview.sourceName, 0L)
+                                    },
+                                    enabled = !saveBusy,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Nghe toàn bộ bản gốc")
+                                }
+                                Button(
+                                    onClick = {
+                                        onPreview(
+                                            Uri.fromFile(preview.previewFile),
+                                            "Bản đã chỉnh sửa · " + preview.fileName,
+                                            0L
+                                        )
+                                    },
+                                    enabled = !saveBusy,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Nghe thử toàn bộ bản đã chỉnh sửa")
+                                }
+                                OutlinedButton(
+                                    onClick = { showSaveDialog = true },
+                                    enabled = !saveBusy,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.SaveAlt, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Chọn lưu bản gốc, bản sửa hoặc cả hai")
+                                }
+                                if (saveBusy) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Đang lưu vào Kho tệp…", fontSize = 11.sp)
+                                    }
+                                }
+                                if (saveMessage.isNotBlank()) {
+                                    Text(
+                                        saveMessage,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }
@@ -977,6 +1098,7 @@ internal fun AudioCleanerScreen(
                     if (start == null || end == null || start < 0L || end <= start || end > duration) {
                         errorMessage = "Mốc thời gian không hợp lệ hoặc vượt quá thời lượng tệp."
                     } else {
+                        clearExportPreview()
                         segments = (segments + AudioCutSegment(
                             startMs = start,
                             endMs = end,
@@ -995,6 +1117,99 @@ internal fun AudioCleanerScreen(
         )
     }
 }
+
+    if (showSaveDialog && exportResult != null) {
+        val preview = exportResult ?: return
+        AlertDialog(
+            onDismissRequest = { if (!saveBusy) showSaveDialog = false },
+            title = { Text("Bạn muốn lưu bản nào?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Chọn lưu cả hai file hoặc chỉ một file. File gốc luôn được giữ nguyên.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = saveChoice == AudioSaveChoice.BOTH,
+                            onClick = { saveChoice = AudioSaveChoice.BOTH }
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("Lưu cả hai bản", fontWeight = FontWeight.SemiBold)
+                            Text("Bản gốc + bản đã chỉnh sửa", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = saveChoice == AudioSaveChoice.EDITED_ONLY,
+                            onClick = { saveChoice = AudioSaveChoice.EDITED_ONLY }
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("Chỉ lưu bản đã chỉnh sửa", fontWeight = FontWeight.SemiBold)
+                            Text("MP3 đã loại bỏ các đoạn bạn chọn", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = saveChoice == AudioSaveChoice.ORIGINAL_ONLY,
+                            onClick = { saveChoice = AudioSaveChoice.ORIGINAL_ONLY }
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text("Chỉ lưu bản gốc", fontWeight = FontWeight.SemiBold)
+                            Text("Sao chép nguyên file, không chỉnh sửa", fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !saveBusy,
+                    onClick = {
+                        saveBusy = true
+                        scope.launch {
+                            try {
+                                val summary = withContext(Dispatchers.IO) {
+                                    AudioCleanerEngine.saveExport(context, preview, saveChoice)
+                                }
+                                val message = buildString {
+                                    if (summary.savedFiles.isNotEmpty()) {
+                                        append("Đã lưu vào Kho tệp: ")
+                                        append(summary.savedFiles.joinToString(", "))
+                                        append(".")
+                                    }
+                                    if (summary.failures.isNotEmpty()) {
+                                        if (isNotEmpty()) append(" ")
+                                        append("Có lỗi: ")
+                                        append(summary.failures.joinToString("; "))
+                                    }
+                                    if (isEmpty()) append("Không lưu được file nào.")
+                                }
+                                saveMessage = message
+                                report(message)
+                            } catch (exception: Exception) {
+                                val message = "Lưu file thất bại: " +
+                                    (exception.message ?: "Lỗi không xác định.")
+                                saveMessage = message
+                                report(message)
+                            } finally {
+                                saveBusy = false
+                                showSaveDialog = false
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (saveBusy) "Đang lưu…" else "Lưu vào Kho tệp")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !saveBusy,
+                    onClick = { showSaveDialog = false }
+                ) { Text("Để sau") }
+            }
+        )
+    }
+
 
 @Composable
 private fun AudioCutSegmentCard(
@@ -1220,12 +1435,12 @@ internal object AudioCleanerEngine {
         }
         val targetRate = Mp3OutputConfig.sampleRateFor(info.sampleRate)
         val targetChannels = info.channels
+        val targetBitrate = Mp3OutputConfig.bitrateFor(targetRate)
         val fileId = UUID.randomUUID().toString()
         val tempFile = File(context.cacheDir, "vov-cleaned-$fileId.mp3")
-        val timestamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        val timestamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val baseName = safeBaseName(sourceName)
-        val outputName = "\${baseName}-cleaned-$timestamp.mp3"
-        val reportName = "\${baseName}-cleaning-report-$timestamp.txt"
+        val outputName = "$baseName-cleaned-$timestamp.mp3"
 
         var encoder: Mp3EncoderWriter? = null
         try {
@@ -1233,7 +1448,7 @@ internal object AudioCleanerEngine {
                 outputFile = tempFile,
                 sampleRate = targetRate,
                 channels = targetChannels,
-                bitrateKbps = Mp3OutputConfig.BITRATE_KBPS
+                bitrateKbps = targetBitrate
             )
             encoder = activeEncoder
             val sink = PcmByteSink(activeEncoder, targetChannels)
@@ -1321,32 +1536,97 @@ internal object AudioCleanerEngine {
                 appendLine("VOV GIAO THÔNG+ — BÁO CÁO AUDIO CLEANER")
                 appendLine("Tệp gốc: $sourceName")
                 appendLine("Tệp xuất: $outputName")
-                appendLine("Thời lượng nguồn theo timeline: \${formatAudioTime(durationMs)}")
-                appendLine("Thời lượng các khoảng đã cắt: \${formatAudioTime(removedMs)}")
-                appendLine("Timestamp gap đã nén trong vùng giữ: \${formatAudioTime(compactedGapMs)}")
-                appendLine("Thời lượng PCM còn lại: \${formatAudioTime(actualKeptMs)}")
-                appendLine("Định dạng: MP3 CBR \${Mp3OutputConfig.BITRATE_KBPS} kbps")
+                appendLine("Thời lượng nguồn theo timeline: ${formatAudioTime(durationMs)}")
+                appendLine("Thời lượng các khoảng đã cắt: ${formatAudioTime(removedMs)}")
+                appendLine("Timestamp gap đã nén trong vùng giữ: ${formatAudioTime(compactedGapMs)}")
+                appendLine("Thời lượng PCM còn lại: ${formatAudioTime(actualKeptMs)}")
+                appendLine("Định dạng: MP3 CBR $targetBitrate kbps")
                 appendLine("Tần số lấy mẫu: $targetRate Hz")
                 appendLine("Số kênh: $targetChannels")
                 appendLine("Mô hình nhận diện: YAMNet (xử lý trên thiết bị)")
                 appendLine()
                 appendLine("CÁC ĐOẠN ĐÃ LOẠI BỎ")
                 mergedRemoved.forEachIndexed { index, pair ->
-                    appendLine("\${index + 1}. \${formatAudioTime(pair.first)} – \${formatAudioTime(pair.second)}")
+                    appendLine("${index + 1}. ${formatAudioTime(pair.first)} – ${formatAudioTime(pair.second)}")
                 }
                 appendLine()
                 appendLine("File gốc không bị thay đổi. Hãy nghe kiểm tra bản xuất trước khi sử dụng.")
             }
-            val audioUri = publishFile(context, tempFile, outputName, "audio/mpeg")
-            val reportUri = publishText(context, reportName, reportText)
-            tempFile.delete()
-            postProgress(onProgress, 1f, "Đã lưu bản MP3 và báo cáo.")
-            AudioExportResult(audioUri, reportUri, outputName, removedMs, actualKeptMs, compactedGapMs)
+            val sourceMimeType = context.contentResolver.getType(sourceUri)
+                ?: info.mimeType.ifBlank { "application/octet-stream" }
+            postProgress(onProgress, 1f, "Đã tạo bản nghe thử MP3 CBR $targetBitrate kbps.")
+            AudioExportResult(
+                previewFile = tempFile,
+                sourceUri = sourceUri,
+                sourceName = sourceName,
+                sourceMimeType = sourceMimeType,
+                fileName = outputName,
+                reportText = reportText,
+                removedMs = removedMs,
+                keptMs = actualKeptMs,
+                timestampGapMs = compactedGapMs,
+                bitrateKbps = targetBitrate
+            )
         } catch (exception: Exception) {
             encoder?.close()
             tempFile.delete()
             throw exception
         }
+    }
+
+
+    suspend fun saveExport(
+        context: Context,
+        result: AudioExportResult,
+        choice: AudioSaveChoice
+    ): AudioSaveSummary = withContext(Dispatchers.IO) {
+        val saved = mutableListOf<String>()
+        val failures = mutableListOf<String>()
+
+        if (choice == AudioSaveChoice.BOTH || choice == AudioSaveChoice.ORIGINAL_ONLY) {
+            val originalName = originalOutputName(result.sourceName)
+            runCatching {
+                val mime = context.contentResolver.getType(result.sourceUri)
+                    ?: result.sourceMimeType.ifBlank { "application/octet-stream" }
+                publishUri(
+                    context = context,
+                    sourceUri = result.sourceUri,
+                    name = originalName,
+                    mime = mime,
+                    folder = "Audio Originals"
+                )
+            }.onSuccess {
+                saved += originalName
+            }.onFailure {
+                failures += "Bản gốc: " + (it.message ?: "không thể sao chép.")
+            }
+        }
+
+        if (choice == AudioSaveChoice.BOTH || choice == AudioSaveChoice.EDITED_ONLY) {
+            runCatching {
+                publishFile(context, result.previewFile, result.fileName, "audio/mpeg", "Audio Cleaned")
+            }.onSuccess {
+                saved += result.fileName
+                val reportName = result.fileName.substringBeforeLast('.') + "-report.txt"
+                runCatching {
+                    publishText(context, reportName, result.reportText, "Audio Cleaned")
+                }.onFailure {
+                    failures += "Báo cáo: " + (it.message ?: "không thể lưu báo cáo.")
+                }
+            }.onFailure {
+                failures += "Bản đã chỉnh sửa: " + (it.message ?: "không thể lưu MP3.")
+            }
+        }
+
+        AudioSaveSummary(saved, failures)
+    }
+
+    private fun originalOutputName(sourceName: String): String {
+        val extension = sourceName.substringAfterLast('.', "")
+            .takeIf { it.isNotBlank() && it.length <= 8 && it.all { ch -> ch.isLetterOrDigit() } }
+            ?.let { ".$it" }.orEmpty()
+        val timestamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        return safeBaseName(sourceName) + "-original-" + timestamp + extension
     }
 
     private fun ensureModel(context: Context, onProgress: (Float) -> Unit): File {
@@ -1421,14 +1701,20 @@ internal object AudioCleanerEngine {
         return result
     }
 
-    private fun publishFile(context: Context, source: File, name: String, mime: String): Uri {
+    private fun publishFile(
+        context: Context,
+        source: File,
+        name: String,
+        mime: String,
+        folder: String = "Audio Cleaned"
+    ): Uri {
         if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(
                     MediaStore.MediaColumns.RELATIVE_PATH,
-                    Environment.DIRECTORY_DOWNLOADS + "/VOV Giao Thong+/Audio Cleaned"
+                    Environment.DIRECTORY_DOWNLOADS + "/VOV Giao Thong+/" + folder
                 )
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
@@ -1450,11 +1736,9 @@ internal object AudioCleanerEngine {
                 throw exception
             }
         }
-        val directory = File(
-            context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-            "VOV Giao Thong+/Audio Cleaned"
-        )
-        if (!directory.exists() && !directory.mkdirs()) error("Không thể tạo thư mục lưu bản đã làm sạch.")
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        val directory = File(base, "VOV Giao Thong+/" + folder)
+        if (!directory.exists() && !directory.mkdirs()) error("Không thể tạo thư mục lưu file.")
         val destination = File(directory, name)
         FileInputStream(source).use { input ->
             FileOutputStream(destination).use { output -> input.copyTo(output) }
@@ -1462,11 +1746,73 @@ internal object AudioCleanerEngine {
         return Uri.fromFile(destination)
     }
 
-    private fun publishText(context: Context, name: String, content: String): Uri? {
+    private fun publishUri(
+        context: Context,
+        sourceUri: Uri,
+        name: String,
+        mime: String,
+        folder: String
+    ): Uri {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/VOV Giao Thong+/" + folder
+                )
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val destination = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Không thể tạo bản sao của file gốc.")
+            try {
+                val input = context.contentResolver.openInputStream(sourceUri)
+                    ?: error("Không còn quyền đọc file gốc. Hãy chọn lại file nguồn.")
+                input.use { source ->
+                    context.contentResolver.openOutputStream(destination, "w")?.use { output ->
+                        source.copyTo(output)
+                    } ?: error("Không thể ghi bản sao của file gốc.")
+                }
+                context.contentResolver.update(
+                    destination,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+                return destination
+            } catch (exception: Exception) {
+                context.contentResolver.delete(destination, null, null)
+                throw exception
+            }
+        }
+
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        val directory = File(base, "VOV Giao Thong+/" + folder)
+        if (!directory.exists() && !directory.mkdirs()) error("Không thể tạo thư mục lưu bản gốc.")
+        val destination = File(directory, name)
+        try {
+            val input = context.contentResolver.openInputStream(sourceUri)
+                ?: error("Không còn quyền đọc file gốc. Hãy chọn lại file nguồn.")
+            input.use { source ->
+                FileOutputStream(destination).use { output -> source.copyTo(output) }
+            }
+            return Uri.fromFile(destination)
+        } catch (exception: Exception) {
+            destination.delete()
+            throw exception
+        }
+    }
+
+    private fun publishText(
+        context: Context,
+        name: String,
+        content: String,
+        folder: String = "Audio Cleaned"
+    ): Uri? {
         val temp = File(context.cacheDir, "clean-report-${UUID.randomUUID()}.txt")
         temp.writeText(content, Charsets.UTF_8)
         return try {
-            publishFile(context, temp, name, "text/plain")
+            publishFile(context, temp, name, "text/plain", folder)
         } finally {
             temp.delete()
         }
@@ -1745,7 +2091,7 @@ private class Mp3EncoderWriter(
             ((high shl 8) or low).toShort()
         }
         val samplesPerChannel = sampleCount / channels
-        val output = ByteArray(lame.getMp3bufferSize(samplesPerChannel))
+        val output = ByteArray(Mp3OutputConfig.outputBufferSize(samplesPerChannel))
         val encodedBytes = if (channels == 1) {
             lame.encode(samples, samples, samplesPerChannel, output)
         } else {
