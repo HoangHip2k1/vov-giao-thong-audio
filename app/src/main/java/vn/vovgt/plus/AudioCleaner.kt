@@ -86,6 +86,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import net.qiujuer.lame.Lame
 import org.tensorflow.lite.Interpreter
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -242,8 +243,124 @@ internal data class AudioExportResult(
     val reportUri: Uri?,
     val fileName: String,
     val removedMs: Long,
-    val keptMs: Long
+    val keptMs: Long,
+    val timestampGapMs: Long = 0L
 )
+
+internal object Mp3OutputConfig {
+    const val BITRATE_KBPS = 192
+    private val lowerSampleRates = listOf(32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000)
+
+    fun sampleRateFor(inputSampleRate: Int): Int {
+        require(inputSampleRate >= 8_000) { "Tần số lấy mẫu dưới 8 kHz chưa được MP3 encoder hỗ trợ." }
+        return if (inputSampleRate >= 44_100) {
+            44_100
+        } else {
+            lowerSampleRates.firstOrNull { it <= inputSampleRate }
+                ?: error("Không tìm được tần số MP3 phù hợp cho nguồn âm thanh.")
+        }
+    }
+}
+
+internal object AudioTimelineCompactor {
+    fun overlapDurationUs(
+        gapStartUs: Long,
+        gapEndUs: Long,
+        keepIntervalsMs: List<Pair<Long, Long>>
+    ): Long {
+        if (gapEndUs <= gapStartUs) return 0L
+        return keepIntervalsMs.sumOf { (startMs, endMs) ->
+            val overlapStartUs = max(gapStartUs, startMs.coerceAtLeast(0L) * 1_000L)
+            val overlapEndUs = min(gapEndUs, endMs.coerceAtLeast(0L) * 1_000L)
+            (overlapEndUs - overlapStartUs).coerceAtLeast(0L)
+        }
+    }
+}
+
+internal object SongSegmentDetector {
+    private const val JOIN_GAP_MS = 1_600L
+    private const val EDGE_PADDING_MS = 320L
+    private const val MIN_SEGMENT_MS = 900L
+    private const val SPEECH_BARRIER_SCORE = 0.45f
+
+    fun detect(frames: List<AudioFrameScores>, durationMs: Long): List<AudioCutSegment> {
+        val ordered = frames.sortedBy { it.startMs }
+        val speechBarriers = ordered.filter(::isSpeechBarrier)
+        val groups = mutableListOf<MutableList<AudioFrameScores>>()
+        var current: MutableList<AudioFrameScores>? = null
+        var lastCandidateEndMs = -1L
+        var blockedUntilMs = 0L
+
+        for (frame in ordered) {
+            if (isSpeechBarrier(frame)) {
+                current = null
+                lastCandidateEndMs = -1L
+                blockedUntilMs = max(blockedUntilMs, frame.endMs)
+                continue
+            }
+
+            // A YAMNet window can overlap the speech window on both sides.
+            // Do not auto-cut overlapping windows; false negatives are safer than deleting speech.
+            if (frame.startMs < blockedUntilMs) {
+                current = null
+                lastCandidateEndMs = -1L
+                continue
+            }
+
+            val decision = SongFrameClassifier.classify(frame)
+            if (decision.candidate) {
+                if (current == null || frame.startMs - lastCandidateEndMs > JOIN_GAP_MS) {
+                    current = mutableListOf()
+                    groups += current
+                }
+                current.add(frame)
+                lastCandidateEndMs = max(lastCandidateEndMs, frame.endMs)
+            } else if (current != null && frame.startMs - lastCandidateEndMs > JOIN_GAP_MS) {
+                current = null
+            }
+        }
+
+        return groups.mapNotNull { group ->
+            val first = group.first()
+            val last = group.maxBy { it.endMs }
+            val previousSpeech = speechBarriers.lastOrNull { it.startMs <= first.startMs }
+            val nextSpeech = speechBarriers.firstOrNull { it.startMs >= last.startMs }
+            val start = maxOf(
+                0L,
+                first.startMs - EDGE_PADDING_MS,
+                previousSpeech?.endMs ?: 0L
+            )
+            val end = minOf(
+                durationMs,
+                last.endMs + EDGE_PADDING_MS,
+                nextSpeech?.startMs ?: durationMs
+            )
+            if (end - start < MIN_SEGMENT_MS) return@mapNotNull null
+
+            val decisions = group.map(SongFrameClassifier::classify)
+            val strongFrames = decisions.count { it.highConfidence }
+            val requiredStrongFrames = max(2, kotlin.math.ceil(group.size * 0.40).toInt())
+            val highConfidence = strongFrames >= requiredStrongFrames && end - start >= 2_000L
+            val confidence = decisions.map { it.confidence }.average().toInt().coerceIn(1, 99)
+
+            AudioCutSegment(
+                startMs = start,
+                endMs = end,
+                confidence = confidence,
+                reason = if (highConfidence) "Bài hát" else "Âm nhạc cần nghe kiểm tra",
+                enabled = highConfidence
+            )
+        }
+    }
+
+    private fun isSpeechBarrier(frame: AudioFrameScores): Boolean {
+        val strongSongVocal = frame.song >= 0.16f ||
+            frame.singing >= 0.24f ||
+            frame.vocalMusic >= 0.24f ||
+            frame.acapella >= 0.20f
+        return frame.speech >= SPEECH_BARRIER_SCORE && !strongSongVocal
+    }
+}
 
 @Composable
 internal fun AudioCleanerScreen(
@@ -748,7 +865,7 @@ internal fun AudioCleanerScreen(
                 ) {
                     Text("5. Xuất bản ghi đã làm sạch", fontWeight = FontWeight.Bold)
                     Text(
-                        "Xuất FLAC không mất dữ liệu do nén. File gốc được giữ nguyên; ứng dụng tạo thêm file mới và báo cáo các mốc đã cắt.",
+                        "Xuất MP3 CBR 192 kbps. File gốc được giữ nguyên; ứng dụng tạo file mới và báo cáo các mốc đã cắt.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -759,7 +876,7 @@ internal fun AudioCleanerScreen(
                             exportBusy = true
                             errorMessage = ""
                             progress = 0f
-                            progressLabel = "Đang chuẩn bị xuất FLAC…"
+                            progressLabel = "Đang chuẩn bị xuất MP3 192 kbps…"
                             scope.launch {
                                 try {
                                     val exported = AudioCleanerEngine.export(
@@ -774,7 +891,7 @@ internal fun AudioCleanerScreen(
                                     }
                                     exportResult = exported
                                     progress = 1f
-                                    progressLabel = "Đã xuất file FLAC."
+                                    progressLabel = "Đã xuất file MP3."
                                     report("Đã lưu ${exported.fileName} vào Download/VOV Giao Thong+/Audio Cleaned.")
                                 } catch (exception: Exception) {
                                     errorMessage = exception.message ?: "Không thể xuất bản ghi đã làm sạch."
@@ -798,7 +915,7 @@ internal fun AudioCleanerScreen(
                         } else {
                             Icon(Icons.Default.SaveAlt, contentDescription = null)
                             Spacer(Modifier.width(7.dp))
-                            Text("Xuất FLAC đã làm sạch")
+                            Text("Xuất MP3 đã làm sạch")
                         }
                     }
                     if (exportBusy) {
@@ -813,7 +930,7 @@ internal fun AudioCleanerScreen(
                                 Text("Đã xuất thành công", fontWeight = FontWeight.Bold, color = Color(0xFF16845E))
                                 Text(saved.fileName, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    "Đã loại bỏ ${formatAudioTime(saved.removedMs)} · còn ${formatAudioTime(saved.keptMs)}",
+                                    "Đã loại bỏ ${formatAudioTime(saved.removedMs)} · nén gap ${formatAudioTime(saved.timestampGapMs)} · còn ${formatAudioTime(saved.keptMs)}",
                                     fontSize = 10.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1094,25 +1211,30 @@ internal object AudioCleanerEngine {
             cursor = max(cursor, end)
         }
         if (cursor < durationMs) keepIntervals += cursor to durationMs
-        val keptMs = keepIntervals.sumOf { it.second - it.first }
-        require(keptMs >= 1000L) { "Không còn đủ nội dung để xuất sau khi cắt." }
+        val timelineKeptMs = keepIntervals.sumOf { it.second - it.first }
+        require(timelineKeptMs >= 1_000L) { "Không còn đủ nội dung để xuất sau khi cắt." }
 
         val info = AudioPcmDecoder.inspect(context, sourceUri)
         require(info.channels in 1..2) {
-            "Bản ghi nhiều hơn 2 kênh chưa được hỗ trợ xuất FLAC. Hãy dùng bản mono hoặc stereo."
+            "Bản ghi nhiều hơn 2 kênh chưa được hỗ trợ xuất MP3. Hãy dùng bản mono hoặc stereo."
         }
-        val targetRate = if (info.sampleRate > 48_000) 44_100 else info.sampleRate
+        val targetRate = Mp3OutputConfig.sampleRateFor(info.sampleRate)
         val targetChannels = info.channels
         val fileId = UUID.randomUUID().toString()
-        val tempFile = File(context.cacheDir, "vov-cleaned-$fileId.flac")
+        val tempFile = File(context.cacheDir, "vov-cleaned-$fileId.mp3")
         val timestamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
         val baseName = safeBaseName(sourceName)
-        val outputName = "${baseName}-cleaned-$timestamp.flac"
-        val reportName = "${baseName}-cleaning-report-$timestamp.txt"
+        val outputName = "\${baseName}-cleaned-$timestamp.mp3"
+        val reportName = "\${baseName}-cleaning-report-$timestamp.txt"
 
-        var encoder: FlacEncoderWriter? = null
+        var encoder: Mp3EncoderWriter? = null
         try {
-            val activeEncoder = FlacEncoderWriter(tempFile, targetRate, targetChannels)
+            val activeEncoder = Mp3EncoderWriter(
+                outputFile = tempFile,
+                sampleRate = targetRate,
+                channels = targetChannels,
+                bitrateKbps = Mp3OutputConfig.BITRATE_KBPS
+            )
             encoder = activeEncoder
             val sink = PcmByteSink(activeEncoder, targetChannels)
             val resampler = InterleavedResampler(info.sampleRate, targetRate, targetChannels) { frame ->
@@ -1120,8 +1242,10 @@ internal object AudioCleanerEngine {
             }
             var activeInterval = -1
             var lastDecodedEndUs: Long? = null
+            var compactedGapUs = 0L
             val fadeMs = 12L
             val channelFrame = FloatArray(targetChannels)
+
             AudioPcmDecoder.decode(context, sourceUri, { samples, sampleRate, channels, chunkPtsUs ->
                 require(sampleRate == info.sampleRate && channels == info.channels) {
                     "Định dạng âm thanh thay đổi trong quá trình giải mã."
@@ -1129,18 +1253,16 @@ internal object AudioCleanerEngine {
                 val frames = samples.size / channels
                 val previousEndUs = lastDecodedEndUs
                 if (previousEndUs != null && chunkPtsUs - previousEndUs > 250_000L) {
-                    val gapStartUs = previousEndUs
-                    val gapEndUs = chunkPtsUs
-                    for (interval in keepIntervals) {
-                        val silenceStartUs = max(gapStartUs, interval.first * 1000L)
-                        val silenceEndUs = min(gapEndUs, interval.second * 1000L)
-                        if (silenceEndUs > silenceStartUs) {
-                            val silenceFrames = ((silenceEndUs - silenceStartUs) * targetRate / 1_000_000L)
-                            sink.appendSilenceFrames(silenceFrames)
-                        }
-                    }
+                    // A PTS gap is missing time, not silence to be re-created in the output.
+                    // Count only the part that falls inside kept intervals, then restart interpolation.
+                    compactedGapUs += AudioTimelineCompactor.overlapDurationUs(
+                        previousEndUs,
+                        chunkPtsUs,
+                        keepIntervals
+                    )
                     resampler.reset()
                 }
+
                 for (frameIndex in 0 until frames) {
                     val timeUs = chunkPtsUs + frameIndex.toLong() * 1_000_000L / sampleRate
                     val timeMs = timeUs / 1000L
@@ -1169,46 +1291,57 @@ internal object AudioCleanerEngine {
                 lastDecodedEndUs = chunkPtsUs + frames.toLong() * 1_000_000L / sampleRate
                 sink.flushIfNeeded()
             }) { value ->
-                postProgress(onProgress, value.coerceIn(0f, 1f), "Đang ghép và mã hóa FLAC…")
+                postProgress(onProgress, value.coerceIn(0f, 1f), "Đang ghép và mã hóa MP3…")
             }
+
             sink.flush()
             activeEncoder.finish()
             activeEncoder.close()
             encoder = null
 
-            require(tempFile.exists() && tempFile.length() > 42L) {
-                "Bộ mã hóa không tạo được tệp FLAC hợp lệ."
+            require(tempFile.exists() && tempFile.length() > 128L) {
+                "Bộ mã hóa không tạo được tệp MP3 hợp lệ."
             }
             FileInputStream(tempFile).use { input ->
-                val signature = ByteArray(4)
-                require(input.read(signature) == 4 && String(signature, Charsets.US_ASCII) == "fLaC") {
-                    "Tệp đầu ra không có chữ ký FLAC hợp lệ."
+                val signature = ByteArray(3)
+                val read = input.read(signature)
+                val hasId3Header = read == 3 && String(signature, Charsets.US_ASCII) == "ID3"
+                val hasMpegFrameSync = read >= 2 &&
+                    (signature[0].toInt() and 0xff) == 0xff &&
+                    (signature[1].toInt() and 0xe0) == 0xe0
+                require(hasId3Header || hasMpegFrameSync) {
+                    "Tệp đầu ra không có header MP3 hợp lệ."
                 }
             }
 
             val removedMs = mergedRemoved.sumOf { it.second - it.first }
+            val actualKeptMs = sink.durationMs(targetRate)
+            val compactedGapMs = compactedGapUs / 1_000L
             val reportText = buildString {
                 appendLine("VOV GIAO THÔNG+ — BÁO CÁO AUDIO CLEANER")
                 appendLine("Tệp gốc: $sourceName")
                 appendLine("Tệp xuất: $outputName")
-                appendLine("Thời lượng gốc: ${formatAudioTime(durationMs)}")
-                appendLine("Thời lượng đã loại bỏ: ${formatAudioTime(removedMs)}")
-                appendLine("Thời lượng còn lại: ${formatAudioTime(keptMs)}")
-                appendLine("Định dạng: FLAC")
+                appendLine("Thời lượng nguồn theo timeline: \${formatAudioTime(durationMs)}")
+                appendLine("Thời lượng các khoảng đã cắt: \${formatAudioTime(removedMs)}")
+                appendLine("Timestamp gap đã nén trong vùng giữ: \${formatAudioTime(compactedGapMs)}")
+                appendLine("Thời lượng PCM còn lại: \${formatAudioTime(actualKeptMs)}")
+                appendLine("Định dạng: MP3 CBR \${Mp3OutputConfig.BITRATE_KBPS} kbps")
+                appendLine("Tần số lấy mẫu: $targetRate Hz")
+                appendLine("Số kênh: $targetChannels")
                 appendLine("Mô hình nhận diện: YAMNet (xử lý trên thiết bị)")
                 appendLine()
                 appendLine("CÁC ĐOẠN ĐÃ LOẠI BỎ")
                 mergedRemoved.forEachIndexed { index, pair ->
-                    appendLine("${index + 1}. ${formatAudioTime(pair.first)} – ${formatAudioTime(pair.second)}")
+                    appendLine("\${index + 1}. \${formatAudioTime(pair.first)} – \${formatAudioTime(pair.second)}")
                 }
                 appendLine()
                 appendLine("File gốc không bị thay đổi. Hãy nghe kiểm tra bản xuất trước khi sử dụng.")
             }
-            val audioUri = publishFile(context, tempFile, outputName, "audio/flac")
+            val audioUri = publishFile(context, tempFile, outputName, "audio/mpeg")
             val reportUri = publishText(context, reportName, reportText)
             tempFile.delete()
-            postProgress(onProgress, 1f, "Đã lưu bản FLAC và báo cáo.")
-            AudioExportResult(audioUri, reportUri, outputName, removedMs, keptMs)
+            postProgress(onProgress, 1f, "Đã lưu bản MP3 và báo cáo.")
+            AudioExportResult(audioUri, reportUri, outputName, removedMs, actualKeptMs, compactedGapMs)
         } catch (exception: Exception) {
             encoder?.close()
             tempFile.delete()
@@ -1265,51 +1398,10 @@ internal object AudioCleanerEngine {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun isSongCandidate(frame: AudioFrameScores): Boolean =
-        SongFrameClassifier.classify(frame).candidate
-
     private fun makeSongSegments(
         frames: List<AudioFrameScores>,
         durationMs: Long
-    ): List<AudioCutSegment> {
-        val groups = mutableListOf<MutableList<AudioFrameScores>>()
-        var current: MutableList<AudioFrameScores>? = null
-        var lastCandidateEndMs = -1L
-        // Frames are emitted in source-timestamp order by the streaming decoder.
-        for (frame in frames) {
-            if (isSongCandidate(frame)) {
-                if (current == null || frame.startMs - lastCandidateEndMs > 1_600L) {
-                    current = mutableListOf()
-                    groups += current
-                }
-                current.add(frame)
-                lastCandidateEndMs = max(lastCandidateEndMs, frame.endMs)
-            } else if (current != null && frame.startMs - lastCandidateEndMs > 1_600L) {
-                current = null
-            }
-        }
-
-        return groups.mapNotNull { group ->
-            val start = (group.first().startMs - 320L).coerceAtLeast(0L)
-            val end = (group.maxOf { it.endMs } + 320L).coerceAtMost(durationMs)
-            // Keep short uncertain candidates visible for listening review instead of silently dropping them.
-            if (end - start < 900L) return@mapNotNull null
-
-            val decisions = group.map(SongFrameClassifier::classify)
-            val strongFrames = decisions.count { it.highConfidence }
-            val requiredStrongFrames = max(2, kotlin.math.ceil(group.size * 0.40).toInt())
-            val highConfidence = strongFrames >= requiredStrongFrames && end - start >= 2_000L
-            val confidence = decisions.map { it.confidence }.average().toInt().coerceIn(1, 99)
-
-            AudioCutSegment(
-                startMs = start,
-                endMs = end,
-                confidence = confidence,
-                reason = if (highConfidence) "Bài hát" else "Âm nhạc cần nghe kiểm tra",
-                enabled = highConfidence
-            )
-        }
-    }
+    ): List<AudioCutSegment> = SongSegmentDetector.detect(frames, durationMs)
 
     private fun mergeIntervals(intervals: List<Pair<Long, Long>>): List<Pair<Long, Long>> {
         if (intervals.isEmpty()) return emptyList()
@@ -1584,12 +1676,19 @@ private class InterleavedResampler(
     }
 }
 
+private interface PcmEncoderWriter : java.io.Closeable {
+    fun write(pcm: ByteArray)
+    fun finish()
+}
+
 private class PcmByteSink(
-    private val encoder: FlacEncoderWriter,
+    private val encoder: PcmEncoderWriter,
     private val channels: Int
 ) {
     private val buffer = ByteArray(64 * 1024)
     private var size = 0
+    var frameCount: Long = 0L
+        private set
 
     fun append(frame: FloatArray) {
         for (channel in 0 until channels) {
@@ -1598,24 +1697,12 @@ private class PcmByteSink(
             buffer[size++] = (sample and 0xff).toByte()
             buffer[size++] = ((sample shr 8) and 0xff).toByte()
         }
+        frameCount++
         if (size >= buffer.size - channels * 2) flush()
     }
 
-    fun appendSilenceFrames(frameCount: Long) {
-        if (frameCount <= 0L) return
-        flush()
-        val bytesPerFrame = channels * 2
-        val chunkBytes = buffer.size - buffer.size % bytesPerFrame
-        val zeroChunk = ByteArray(chunkBytes)
-        val maxFrames = (chunkBytes / bytesPerFrame).toLong()
-        var remaining = frameCount
-        while (remaining > 0L) {
-            val frames = min(remaining, maxFrames)
-            val bytes = (frames * bytesPerFrame).toInt()
-            encoder.write(if (bytes == zeroChunk.size) zeroChunk else zeroChunk.copyOf(bytes))
-            remaining -= frames
-        }
-    }
+    fun durationMs(sampleRate: Int): Long =
+        if (sampleRate > 0) frameCount * 1_000L / sampleRate else 0L
 
     fun flushIfNeeded() {
         if (size >= buffer.size - channels * 2) flush()
@@ -1628,129 +1715,68 @@ private class PcmByteSink(
     }
 }
 
-private class FlacEncoderWriter(
+private class Mp3EncoderWriter(
     outputFile: File,
-    private val sampleRate: Int,
-    private val channels: Int
-) {
-    private val codec: MediaCodec
+    sampleRate: Int,
+    private val channels: Int,
+    bitrateKbps: Int
+) : PcmEncoderWriter {
+    private val lame = Lame(
+        sampleRate,
+        channels,
+        sampleRate,
+        bitrateKbps,
+        if (channels == 1) Lame.LameModel.MONO else Lame.LameModel.JOINT_STEREO,
+        Lame.LameQuality.GOOD
+    )
     private val stream = FileOutputStream(outputFile)
-    private val info = MediaCodec.BufferInfo()
-    private var headerWritten = false
-    private var totalFrames = 0L
-    private var released = false
+    private var finished = false
+    private var closed = false
 
-    init {
-        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_FLAC, sampleRate, channels)
-        format.setInteger(MediaFormat.KEY_FLAC_COMPRESSION_LEVEL, 5)
-        format.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-        codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_FLAC)
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
-    }
+    override fun write(pcm: ByteArray) {
+        check(!closed && !finished) { "MP3 encoder đã đóng hoặc hoàn tất." }
+        require(pcm.size % (channels * 2) == 0) { "PCM buffer không căn theo frame." }
 
-    fun write(pcm: ByteArray) {
-        var offset = 0
-        val bytesPerFrame = channels * 2
-        while (offset < pcm.size) {
-            val inputIndex = codec.dequeueInputBuffer(10_000)
-            if (inputIndex >= 0) {
-                val input = codec.getInputBuffer(inputIndex)
-                    ?: error("Không lấy được vùng đệm đầu vào của bộ mã hóa FLAC.")
-                input.clear()
-                val available = min(input.remaining(), pcm.size - offset)
-                val aligned = available - available % bytesPerFrame
-                if (aligned <= 0) {
-                    codec.queueInputBuffer(inputIndex, 0, 0, totalFrames * 1_000_000L / sampleRate, 0)
-                } else {
-                    input.put(pcm, offset, aligned)
-                    val pts = totalFrames * 1_000_000L / sampleRate
-                    codec.queueInputBuffer(inputIndex, 0, aligned, pts, 0)
-                    totalFrames += aligned / bytesPerFrame
-                    offset += aligned
-                }
-            }
-            drainOutput(false)
+        val sampleCount = pcm.size / 2
+        if (sampleCount == 0) return
+        val samples = ShortArray(sampleCount) { index ->
+            val low = pcm[index * 2].toInt() and 0xff
+            val high = pcm[index * 2 + 1].toInt()
+            ((high shl 8) or low).toShort()
         }
-    }
-
-    fun finish() {
-        var queuedEos = false
-        while (!queuedEos) {
-            val inputIndex = codec.dequeueInputBuffer(10_000)
-            if (inputIndex >= 0) {
-                codec.queueInputBuffer(
-                    inputIndex,
-                    0,
-                    0,
-                    totalFrames * 1_000_000L / sampleRate,
-                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                )
-                queuedEos = true
-            }
-            drainOutput(false)
+        val samplesPerChannel = sampleCount / channels
+        val output = ByteArray(lame.getMp3bufferSize(samplesPerChannel))
+        val encodedBytes = if (channels == 1) {
+            lame.encode(samples, samples, samplesPerChannel, output)
+        } else {
+            lame.encodeInterleaved(samples, samplesPerChannel, output)
         }
-        var complete = false
-        while (!complete) complete = drainOutput(true)
-        stream.flush()
-        check(headerWritten) { "Thiết bị không trả về header FLAC hợp lệ." }
+        check(encodedBytes >= 0) { "LAME không mã hóa được PCM (mã lỗi $encodedBytes)." }
+        if (encodedBytes > 0) stream.write(output, 0, encodedBytes)
     }
 
-    private fun drainOutput(wait: Boolean): Boolean {
+    override fun finish() {
+        check(!closed) { "MP3 encoder đã đóng." }
+        if (finished) return
+        val output = ByteArray(lame.getMp3bufferSize())
         while (true) {
-            val outputIndex = codec.dequeueOutputBuffer(info, if (wait) 10_000L else 0L)
-            when {
-                outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
-                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> writeHeader(codec.outputFormat)
-                outputIndex >= 0 -> {
-                    val output = codec.getOutputBuffer(outputIndex)
-                    if (output != null && info.size > 0) {
-                        val data = output.duplicate()
-                        data.position(info.offset)
-                        data.limit(info.offset + info.size)
-                        val bytes = ByteArray(info.size)
-                        data.get(bytes)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                            writeHeaderBytes(bytes)
-                        } else {
-                            if (!headerWritten) {
-                                val format = codec.outputFormat
-                                writeHeader(format)
-                            }
-                            stream.write(bytes)
-                        }
-                    }
-                    val end = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    codec.releaseOutputBuffer(outputIndex, false)
-                    if (end) return true
-                }
-            }
+            val count = lame.flush(output)
+            check(count >= 0) { "LAME không thể flush MP3 (mã lỗi $count)." }
+            if (count == 0) break
+            stream.write(output, 0, count)
         }
+        stream.flush()
+        finished = true
     }
 
-    private fun writeHeader(format: MediaFormat) {
-        if (headerWritten) return
-        val csd = try { format.getByteBuffer("csd-0") } catch (_: Exception) { null } ?: return
-        val data = csd.duplicate()
-        val bytes = ByteArray(data.remaining())
-        data.get(bytes)
-        writeHeaderBytes(bytes)
-    }
-
-    private fun writeHeaderBytes(bytes: ByteArray) {
-        if (headerWritten || bytes.size < 4) return
-        if (String(bytes, 0, 4, Charsets.US_ASCII) == "fLaC") {
-            stream.write(bytes)
-            headerWritten = true
+    override fun close() {
+        if (closed) return
+        closed = true
+        try {
+            lame.close()
+        } finally {
+            stream.close()
         }
-    }
-
-    fun close() {
-        if (released) return
-        released = true
-        try { codec.stop() } catch (_: Exception) { }
-        try { codec.release() } catch (_: Exception) { }
-        try { stream.close() } catch (_: Exception) { }
     }
 }
 
