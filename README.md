@@ -18,12 +18,13 @@ Workflow hiện tại: `.github/workflows/import-source.yml`. Build dùng JDK 17
 
 Thanh điều hướng dưới cùng có 6 tab độc lập:
 
-- **Trực tiếp:** 4 kênh Hà Nội, TP.HCM, Mekong và Duyên Hải.
-- **Lịch phát:** lịch chương trình, tạo link replay, nghe thử và tải.
+- **Nghe:** 4 kênh Hà Nội, TP.HCM, Mekong và Duyên Hải.
+- **Lịch:** lịch chương trình, tạo link replay, nghe thử và tải.
 - **VOV:** trình duyệt nội dung công khai VOV Nghe và xem lại.
-- **Tải xuống:** hàng đợi, tiến độ, quản lý file, bộ nhớ và nghe offline.
-- **Nhật ký:** lịch sử sự kiện tải xuống có thời gian, nguồn, trạng thái và chi tiết.
-- **Tài khoản:** đăng nhập VOV Media trong WebView.
+- **Tải:** hàng đợi, tiến độ, quản lý file, bộ nhớ và nghe offline.
+- **Thêm:** mở các khu vực phụ gồm Nhật ký và Tài khoản VOV Media.
+
+Thanh điều hướng được rút gọn còn 5 mục để tránh nhãn tab chồng lấn trên điện thoại. Mini player nằm trong vùng bottom bar do Scaffold quản lý, vì vậy nội dung màn hình được tự động chừa chỗ và không bị player che.
 
 Các tab đã mở được giữ trong composition để trạng thái giao diện và WebView không bị tạo lại khi chuyển tab. Trình phát nền hoạt động độc lập với việc chuyển tab.
 
